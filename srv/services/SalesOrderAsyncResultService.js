@@ -111,7 +111,7 @@ class SalesOrderAsyncResultService {
                         case 'SD04':
                         case 'SD11':
                             // 更新数帝单据关系表的对外销售订单号和行号
-                            await this.updateSDDocRel(salesOrder, zrfcLogid, zrfcid, responseData);
+                            await this.updateSDDocRel(salesOrder, zrfcLogid, zrfcid, canum, responseData);
                             break;
                     }
 
@@ -383,7 +383,7 @@ class SalesOrderAsyncResultService {
      * SD02/SD04：更新数帝单据关系表 SDDocRel 的对外销售订单号/行号（无记录则新增）
      * 以业务表主键 SalesOrder + SalesOrderItem 为键，通过物料号匹配 SAP 返回行项目获取对外销售订单行号
      */
-    async updateSDDocRel(salesOrder, zrfcLogid, zrfcid, responseData) {
+    async updateSDDocRel(salesOrder, zrfcLogid, zrfcid, canum, responseData) {
         try {
             const ProcessConfig = cds.entities['com.sap.zictm.ProcessConfig'];
             const config = await cds.run(
@@ -455,9 +455,18 @@ class SalesOrderAsyncResultService {
                     continue;
                 }
 
+                // SD11 场景下按步骤号区分：canum=20 写 ExternalSalesOrder，canum=110 写 InterCompanySalesOrder
+                const isSD11InterCompany = (zrfcid === 'SD11' && canum === 110);
+                const fieldOrder = isSD11InterCompany ? 'InterCompanySalesOrder' : 'ExternalSalesOrder';
+                const fieldOrderItem = isSD11InterCompany ? 'InterCompanySalesOrderItem' : 'ExternalSalesOrderItem';
+                const orderItemVal = String(externalSalesOrderItem).padStart(6, '0');
+
+                const updateSet = { [fieldOrder]: salesOrder, [fieldOrderItem]: orderItemVal };
+                const insertSet = { [fieldOrder]: salesOrder, [fieldOrderItem]: orderItemVal };
+
                 const updateResult = await cds.run(
                     UPDATE(SDDocRel)
-                        .set({ ExternalSalesOrder: salesOrder, ExternalSalesOrderItem: String(externalSalesOrderItem).padStart(6, '0') })
+                        .set(updateSet)
                         .where({ SalesOrder: docSalesOrder, SalesOrderItem: docSalesOrderItem })
                 );
 
@@ -470,8 +479,7 @@ class SalesOrderAsyncResultService {
                             .entries({
                                 SalesOrder: docSalesOrder,
                                 SalesOrderItem: docSalesOrderItem,
-                                ExternalSalesOrder: salesOrder,
-                                ExternalSalesOrderItem: String(externalSalesOrderItem).padStart(6, '0'),
+                                ...insertSet,
                                 zrfcid: zrfcid,
                                 zrfc_logid: zrfcLogid
                             })

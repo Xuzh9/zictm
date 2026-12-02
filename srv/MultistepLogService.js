@@ -102,12 +102,21 @@ module.exports = srv => {
             const pad = (n) => String(n).padStart(2, '0');
             const timeStr = `${utc8.getFullYear()}-${pad(utc8.getMonth() + 1)}-${pad(utc8.getDate())} ${pad(utc8.getHours())}:${pad(utc8.getMinutes())}:${pad(utc8.getSeconds())}`;
 
+            // 获取当前登录用户（XSUAA 鉴权，未登录时为 anonymous）
+            const attr = req.user?.attr || {};
+            const userName = attr.name
+                || attr.display_name
+                || [attr.given_name, attr.family_name].filter(Boolean).join(' ')
+                || attr.email
+                || attr.user_name
+                || (req.user?.id && req.user.id !== 'anonymous' ? req.user.id : '');
+
             const dbHeadLog = cds.entities['com.sap.zictm.MultistepHeadLog'];
             await cds.run(
                 UPDATE(dbHeadLog)
                     .set({
                         code: 'C',
-                        message: `在${timeStr}关闭`,
+                        message: userName ? `在${timeStr}由${userName}关闭` : `在${timeStr}关闭`,
                         lastExecutionAt: now
                     })
                     .where({ zrfc_logid: zrfcLogid })

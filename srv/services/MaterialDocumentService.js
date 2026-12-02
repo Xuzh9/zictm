@@ -22,8 +22,8 @@ class MaterialDocumentService {
             // 保存 zrfcLogid 到实例变量，供后续查询使用
             this.zrfcLogid = zrfcLogid;
 
-            // 读取 ProcessConfig 表获取业务表名
-            const businessTable = await this.getBusinessTable(zrfcid);
+            // 读取 ProcessConfig 表获取业务表名（SD11 固定从 OutboundDelivery 销售出库单表取数）
+            const businessTable = zrfcid === 'SD11' ? 'OutboundDelivery' : await this.getBusinessTable(zrfcid);
             if (!businessTable) {
                 return {
                     code: 'E',
@@ -55,11 +55,11 @@ class MaterialDocumentService {
                 return itemA.localeCompare(itemB);
             });
 
-            // 构建物料凭证数据（MM02 需要异步查询批次库存）
-            const materialDocData = await this.buildMaterialDocumentData(businessDataList, zrfcid);
+            // 构建物料凭证数据（MM02 需要异步查询批次库存，SD11 需要上一步采购订单号 objkey）
+            const materialDocData = await this.buildMaterialDocumentData(businessDataList, zrfcid, objkey);
 
             // 校验：没有行项目则不调用 API
-            if (!materialDocData.to_MaterialDocumentItem || !materialDocData.to_MaterialDocumentItem.results || materialDocData.to_MaterialDocumentItem.results.length === 0) {
+            if (!materialDocData.to_MaterialDocumentItem || materialDocData.to_MaterialDocumentItem.length === 0) {
                 return {
                     code: 'E',
                     message: '物料凭证行项目为空，未调用过账 API',
@@ -68,31 +68,47 @@ class MaterialDocumentService {
             }
 
             // 幂等校验：过账前先按 ReferenceDocument 查询是否已有未冲销的物料凭证，有则跳过过账
-            const existingMaterialDocument = await this.findUnreversedMaterialDocument(materialDocData.ReferenceDocument);
-            if (existingMaterialDocument) {
-                const skipMessage = `参考凭证 ${materialDocData.ReferenceDocument} 已存在未冲销的物料凭证 ${existingMaterialDocument}，跳过过账`;
-                console.log(`[MaterialDocumentService] ${skipMessage}`);
-                return {
-                    code: 'S',
-                    message: skipMessage,
-                    objkey: existingMaterialDocument
-                };
+            // SD11（采购订单退货 161）不做此校验
+            let existingMaterialDocument = '';
+            if (zrfcid !== 'SD11') {
+                existingMaterialDocument = await this.findUnreversedMaterialDocument(materialDocData.ReferenceDocument);
+                if (existingMaterialDocument) {
+                    const skipMessage = `参考凭证 ${materialDocData.ReferenceDocument} 已存在未冲销的物料凭证 ${existingMaterialDocument}，跳过过账`;
+                    console.log(`[MaterialDocumentService] ${skipMessage}`);
+                    return {
+                        code: 'S',
+                        message: skipMessage,
+                        objkey: existingMaterialDocument
+                    };
+                }
             }
 
             // 使用 SAP Cloud SDK 的 executeHttpRequest 方法获取 CSRF token
+            // 必须带 ?$top=1 限制返回量，否则 A_MaterialDocumentHeader 全量返回几十万条会 OOM
             const csrfResult = await this.commonUtils.executeHttpRequestWithRetry(
                 {
                     destinationName: this.commonUtils.getDestinationName()
                 },
                 {
                     method: 'GET',
-                    url: '/sap/opu/odata/sap/API_MATERIAL_DOCUMENT_SRV/A_MaterialDocumentHeader',
+                    url: '/sap/opu/odata/sap/API_MATERIAL_DOCUMENT_SRV/A_MaterialDocumentHeader?$top=1',
                     headers: {
                         'X-CSRF-Token': 'Fetch',
                         'Accept': 'application/json'
                     },
+                    validateStatus: function (status) {
+                        return true;
+                    }
                 }
             );
+
+            if (csrfResult.status < 200 || csrfResult.status >= 300) {
+                return {
+                    code: 'E',
+                    message: `获取 CSRF token 失败 (${csrfResult.status})`,
+                    objkey: ''
+                };
+            }
 
             // 提取 cookie（需要在 POST 请求中带上）
             const cookies = csrfResult.headers['set-cookie'] || [];
@@ -270,6 +286,10 @@ class MaterialDocumentService {
                     } else {
                         businessData = await cds.run(SELECT.from(BusinessEntity).where({ zrfc_logid: this.zrfcLogid }));
                     }
+                case 'OutboundDelivery':
+                    // SD11：OutboundDelivery 表按 zrfc_logid 查询（objkey 是采购订单号，不用于过滤业务表）
+                    businessData = await cds.run(SELECT.from(BusinessEntity).where({ zrfc_logid: this.zrfcLogid }));
+                    break;
                 default:
                     // 默认使用 zrfc_logid 查询
                     businessData = await cds.run(SELECT.from(BusinessEntity).where({ zrfc_logid: this.zrfcLogid }));
@@ -299,22 +319,29 @@ class MaterialDocumentService {
     }
 
     /**
-     * 按参考凭证查询是否已存在未冲销的物料凭证
-     * 冲销判定：冲销凭证本身（GoodsMovementCode = 06）、行项目全部标记 GoodsMovementIsCancelled、
-     * 或被其他行项目的 ReversedMaterialDocument 引用，均视为已冲销
-     * @param {string} referenceDocument - 参考凭证号
+     * 按参考凭证查询是否已存在未冲销的物料凭证（fail-closed）
+     * 一次 GET 头部 + expand 到行项目，按行项目 GoodsMovementIsCancelled（布尔值）判定：
+     *   404 或 200+0 条 → SAP 里没有这个凭证 → 幂等校验通过（return ''）
+     *   头部命中 → 查每个头部的行项目，任一 GoodsMovementIsCancelled 不为 true → 凭证未冲销，返回
+     *   所有头部行项目全为 true → 全部已冲销 → return ''
+     *   其他非 2xx / 超时 / 异常 → 抛错阻止过账，避免校验失效时静默生成重复凭证
+     * @param {string} referenceDocument - 参考凭证号（MM02 为 PIOrder-ID 组合，MM01 为 TransferOrder）
      * @returns {Promise<string>} 已存在的未冲销物料凭证号（无则为空字符串）
      */
     async findUnreversedMaterialDocument(referenceDocument) {
         const refDoc = String(referenceDocument ?? '').trim();
-        if (!refDoc) return '';
+        if (!refDoc) {
+            throw new Error('参考凭证(ReferenceDocument)为空，无法执行幂等校验，已阻止过账');
+        }
 
         try {
             const filter = encodeURIComponent(`ReferenceDocument eq '${refDoc.replace(/'/g, "''")}'`);
-            const url = '/sap/opu/odata/sap/API_MATERIAL_DOCUMENT_SRV/A_MaterialDocumentHeader'
-                + `?$filter=${filter}`
-                + '&$select=MaterialDocument,MaterialDocumentYear,GoodsMovementCode'
-                + '&$expand=to_MaterialDocumentItem($select=MaterialDocumentItem,GoodsMovementIsCancelled,ReversedMaterialDocument,ReversedMaterialYear,ReversedMaterialItem)';
+            const baseUrl = '/sap/opu/odata/sap/API_MATERIAL_DOCUMENT_SRV/A_MaterialDocumentHeader';
+            // 与参考地址保持一致：$select 只在头部取两个键，行项目走 $expand 全量返回
+            const url = `${baseUrl}?$filter=${filter}&$expand=to_MaterialDocumentItem`;
+
+            console.log(`[MaterialDocumentService.findUnreversedMaterialDocument] 查询 referenceDocument='${refDoc}'`);
+            console.log(`[MaterialDocumentService.findUnreversedMaterialDocument] URL: ${url}`);
 
             const result = await this.commonUtils.executeHttpRequestWithRetry(
                 {
@@ -333,62 +360,73 @@ class MaterialDocumentService {
                 }
             );
 
-            if (result.status < 200 || result.status >= 300) {
-                console.warn('[MaterialDocumentService] 参考凭证查询失败，跳过幂等校验:', result.status, JSON.stringify(result.data));
+            // fail-closed：404 表示 SAP 里没有该参考凭证 → 允许过账
+            if (result.status === 404) {
+                console.log(`[MaterialDocumentService.findUnreversedMaterialDocument] 未找到凭证(404), 允许过账, referenceDocument='${refDoc}'`);
                 return '';
+            }
+
+            // 其他非 2xx → 校验不可信，直接报错阻止过账（不再静默放过）
+            if (result.status < 200 || result.status >= 300) {
+                const sapMessage = result.data?.error?.message?.value
+                    || result.data?.error?.message
+                    || '';
+                throw new Error(`幂等校验查询失败 (HTTP ${result.status})，已阻止过账，referenceDocument='${refDoc}'${sapMessage ? `: ${sapMessage}` : ''}`);
             }
 
             const responseData = typeof result.data === 'string' ? JSON.parse(result.data) : result.data;
             const headers = responseData?.d?.results || [];
 
-            // 收集已被冲销的凭证（冲销凭证行项目上会带被冲销的原凭证号）
-            const reversedDocuments = new Set();
-            headers.forEach(header => {
-                const items = header.to_MaterialDocumentItem?.results || [];
-                items.forEach(item => {
-                    const reversedDoc = String(item.ReversedMaterialDocument || '').trim();
-                    if (reversedDoc) {
-                        reversedDocuments.add(`${reversedDoc}-${String(item.ReversedMaterialYear || '').trim()}`);
-                    }
-                });
-            });
+            console.log(`[MaterialDocumentService.findUnreversedMaterialDocument] 命中 ${headers.length} 条头部, referenceDocument='${refDoc}'`);
 
+            // 0 条 → 幂等校验通过
+            if (headers.length === 0) {
+                return '';
+            }
+
+            // 遍历头部 + expand 的行项目，判定是否存在未冲销的行
             for (const header of headers) {
                 const materialDocument = String(header.MaterialDocument || '').trim();
                 const materialDocumentYear = String(header.MaterialDocumentYear || '').trim();
-                if (!materialDocument) continue;
+                if (!materialDocument || !materialDocumentYear) continue;
 
-                // 冲销凭证本身不视为有效过账凭证
-                if (String(header.GoodsMovementCode || '') === '06') continue;
-
-                // 已被冲销
-                if (reversedDocuments.has(`${materialDocument}-${materialDocumentYear}`)) continue;
-
-                // 行项目全部标记为已冲销/已取消
                 const items = header.to_MaterialDocumentItem?.results || [];
-                if (items.length > 0
-                    && items.every(item => String(item.GoodsMovementIsCancelled || '').trim().toUpperCase() === 'X')) {
-                    continue;
+
+                // 行项目 GoodsMovementIsCancelled 为布尔值：只要不是 true 就算未冲销
+                // （兼容部分网关返回 'X'/'true' 字符串的情况）
+                const isCancelled = (v) => {
+                    if (v === true) return true;
+                    const s = String(v ?? '').trim().toUpperCase();
+                    return s === 'TRUE' || s === 'X';
+                };
+                const hasUncancelledItem = items.some(item => !isCancelled(item.GoodsMovementIsCancelled));
+
+                if (hasUncancelledItem) {
+                    console.log(`[MaterialDocumentService.findUnreversedMaterialDocument] 找到未冲销物料凭证: ${materialDocument}${materialDocumentYear}, 行项目 ${items.length} 条`);
+                    return `${materialDocument}${materialDocumentYear}`;
                 }
 
-                return `${materialDocument}${materialDocumentYear}`;
+                // 所有行都是 X → 整张已冲销 → 继续看下一条头部
+                console.log(`[MaterialDocumentService.findUnreversedMaterialDocument] 凭证 ${materialDocument}${materialDocumentYear} 已全冲销，跳过`);
             }
 
             return '';
         } catch (error) {
-            // 查询异常时不阻塞正常过账
-            console.warn('[MaterialDocumentService] 参考凭证幂等校验异常，继续过账:', error.message);
-            return '';
+            // fail-closed：超时/异常同样阻止过账，避免校验失效时静默生成重复凭证
+            console.error('[MaterialDocumentService.findUnreversedMaterialDocument] 幂等校验异常，已阻止过账:', error.message);
+            throw new Error(`幂等校验查询异常，已阻止过账，referenceDocument='${refDoc}': ${error.message}`);
         }
     }
 
-    async buildMaterialDocumentData(businessDataList, zrfcid) {
+    async buildMaterialDocumentData(businessDataList, zrfcid, objkey) {
         // 构建物料凭证头部数据（使用第一条记录的数据）
         const firstBusinessData = businessDataList[0];
         
         let formattedPostingDate;
-        if (firstBusinessData.PostingDate) {
-            const dateObj = new Date(firstBusinessData.PostingDate);
+        // SD11 过账日期取发货日期 DeliveryDate，其他流程取 PostingDate
+        const postingDateValue = zrfcid === 'SD11' ? firstBusinessData.DeliveryDate : firstBusinessData.PostingDate;
+        if (postingDateValue) {
+            const dateObj = new Date(postingDateValue);
             // 格式：/Date(1234567890123)/
             formattedPostingDate = `/Date(${dateObj.getTime()})/`;
         } else {
@@ -397,19 +435,29 @@ class MaterialDocumentService {
 
         // 根据 zrfcid 选择 ReferenceDocument 字段
         // MM01 使用 TransferOrder
-        // MM02 使用 PIOrder
+        // MM02 使用 PIOrder-ID 组合（PIOrder 是外部订单号，同一 PIOrder 可能对应多个 ID 批次拆分行，
+        // 只用 PIOrder 做 ReferenceDocument 会查到多条历史物料凭证，幂等校验误判）
         let referenceDocument = '';
-        if (zrfcid === 'MM02') {
-            referenceDocument = firstBusinessData.PIOrder || '';
-        } else {
-            referenceDocument = firstBusinessData.TransferOrder || '';
+        switch (zrfcid) {
+            case 'MM02':
+                referenceDocument = String(firstBusinessData.ID || '');
+                break;
+            case 'SD11':
+                // SD11 使用销售出库单号（OutboundDelivery.SalesOrder）
+                referenceDocument = String(firstBusinessData.SalesOrder || '');
+                break;
+            case 'MM01':
+            default:
+                referenceDocument = firstBusinessData.TransferOrder || '';
+                break;
         }
         
         const header = {
             PostingDate: formattedPostingDate,
             MaterialDocumentHeaderText: zrfcid === 'MM01' ? (firstBusinessData.Customer || '') : '',
             ReferenceDocument: referenceDocument,
-            GoodsMovementCode: firstBusinessData.GoodsMovementCode || ''
+            // GoodsMovementCode 必填：01 收货 / 02 发货。SD11 移动类型 161（退货给供应商）属于发货
+            GoodsMovementCode: firstBusinessData.GoodsMovementCode || (zrfcid === 'SD11' ? '01' : '')
         };
 
         // 构建物料凭证行项目
@@ -418,18 +466,110 @@ class MaterialDocumentService {
         if (zrfcid === 'MM02') {
             // MM02: 需要调用批次库存 API 查询批次，按数量分配
             items = await this.buildItemsWithBatchAllocation(businessDataList);
+        } else if (zrfcid === 'SD11') {
+            // SD11: 采购订单退货过账，移动类型固定 161，采购订单号取上一步 objkey
+            items = await this.buildItemsForSD11(businessDataList, objkey);
         } else {
             // MM01: 使用硬编码批次 '2025'
             items = this.buildItemsWithFixedBatch(businessDataList);
         }
 
         if (items.length > 0) {
-            header.to_MaterialDocumentItem = {
-                results: items
-            };
+            // OData V2 Create-Deep 要求导航属性直接是数组，不要 results 包装
+            header.to_MaterialDocumentItem = items;
         }
 
         return header;
+    }
+
+    /**
+     * SD11 采购订单退货过账：移动类型固定 161（退货给供应商）
+     * 采购订单号取上一步 objkey，先查采购订单所有行项目，再按物料匹配对应的采购订单行号
+     */
+    async buildItemsForSD11(businessDataList, objkey) {
+        const purchaseOrder = String(objkey || '').trim();
+        if (!purchaseOrder) {
+            throw new Error('SD11 未获取到上一步采购订单号(objkey)，无法构建退货行项目');
+        }
+
+        // 查询采购订单所有行项目（只查一次，物料匹配在内存中进行）
+        const poItems = await this.getPurchaseOrderItems(purchaseOrder);
+        if (!poItems || poItems.length === 0) {
+            throw new Error(`采购订单 ${purchaseOrder} 未查询到行项目，无法构建退货行项目`);
+        }
+
+        // 物料号归一化（去前导零），避免业务表与采购订单明细物料号前导零不一致
+        const normalizeMaterial = (m) => String(m || '').trim().replace(/^0+/, '');
+
+        const items = [];
+        for (const businessData of businessDataList) {
+            const material = businessData.Material || businessData.Product || '';
+            if (!material) {
+                continue;
+            }
+
+            // 按物料匹配采购订单行项目
+            const matchedPoItem = poItems.find(poItem => normalizeMaterial(poItem.Material) === normalizeMaterial(material));
+            if (!matchedPoItem) {
+                throw new Error(`采购订单 ${purchaseOrder} 行项目中未找到物料 ${material}，无法确定采购订单行号`);
+            }
+
+            const itemText = businessData.SalesOrder && businessData.SalesOrderItem
+                ? `${businessData.SalesOrder}-${businessData.SalesOrderItem}` : '';
+
+            items.push({
+                Material: material,
+                Plant: matchedPoItem.Plant || '',
+                StorageLocation: 'CD01',
+                GoodsMovementType: '101',
+                GoodsMovementRefDocType: 'B',
+                QuantityInEntryUnit: businessData.RequestedQuantity || 0,
+                Batch: '2025',
+                PurchaseOrder: purchaseOrder,
+                PurchaseOrderItem: matchedPoItem.PurchaseOrderItem
+                    ? String(matchedPoItem.PurchaseOrderItem).padStart(5, '0') : '',
+                MaterialDocumentItemText: itemText
+            });
+        }
+        return items;
+    }
+
+    /**
+     * 查询采购订单所有行项目（OData V4 api_purchaseorder_2）
+     * @param {string} purchaseOrder - 采购订单号
+     * @returns {Promise<Array>} 行项目数组（含 PurchaseOrderItem、Material 等）
+     */
+    async getPurchaseOrderItems(purchaseOrder) {
+        const url = `/sap/opu/odata4/sap/api_purchaseorder_2/srvd_a2x/sap/purchaseorder/0001/PurchaseOrder/${purchaseOrder}/_PurchaseOrderItem`;
+        console.log('[MaterialDocumentService.getPurchaseOrderItems] 查询采购订单行项目:', url);
+
+        const result = await this.commonUtils.executeHttpRequestWithRetry(
+            {
+                destinationName: this.commonUtils.getDestinationName()
+            },
+            {
+                method: 'GET',
+                url: url,
+                headers: {
+                    'Accept': 'application/json',
+                    'sap-language': 'ZH'
+                },
+                validateStatus: function (status) {
+                    return true;
+                }
+            }
+        );
+
+        if (result.status < 200 || result.status >= 300) {
+            const errorObj = result.data && result.data.error;
+            const sapMessage = errorObj && errorObj.message
+                ? (errorObj.message.value || errorObj.message)
+                : '';
+            throw new Error(`查询采购订单 ${purchaseOrder} 行项目失败 (${result.status})${sapMessage ? ': ' + sapMessage : ''}`);
+        }
+
+        const responseData = typeof result.data === 'string' ? JSON.parse(result.data) : result.data;
+        return (responseData && responseData.value) || [];
     }
 
     /**
@@ -527,8 +667,13 @@ class MaterialDocumentService {
                 }
             }
 
+            // 查询不到可用批次 → 直接报错，不生成行项目
+            if (allocatedBatches.length === 0) {
+                throw new Error(`物料 ${businessData.Material} 在工厂 ${businessData.Plant} 库位 ${businessData.StorageLocation || ''} 未查询到可用批次库存，无法生成行项目`);
+            }
+
             // 负库存场景：库存不足时，将剩余不足部分累加到第一个批次
-            if (remainingQty > 0 && allocatedBatches.length > 0) {
+            if (remainingQty > 0) {
                 allocatedBatches[0].Quantity += remainingQty;
             }
 
@@ -565,7 +710,8 @@ class MaterialDocumentService {
             try {
                 // 构建 $filter 参数
                 const filter = `Material eq '${Material}' and Plant eq '${Plant}' and StorageLocation eq '${StorageLocation || ''}'`;
-                const url = `/sap/opu/odata/sap/API_MATERIAL_STOCK_SRV/A_MatlStkInAcctMod?$filter=${encodeURIComponent(filter)}&$select=Material,Plant,Batch,StorageLocation,MatlWrhsStkQtyInMatlBaseUnit`;
+                // 必须加 $top 防止 SAP 返回几万条库存行导致 SDK/axios JSON.parse 阻塞 Node.js 事件循环
+                const url = `/sap/opu/odata/sap/API_MATERIAL_STOCK_SRV/A_MatlStkInAcctMod?$filter=${encodeURIComponent(filter)}&$select=Material,Plant,Batch,StorageLocation,MatlWrhsStkQtyInMatlBaseUnit&$top=500`;
                 
                 console.log('[MaterialDocumentService] queryBatchStockForMaterials - 查询URL:', url);
 
@@ -599,7 +745,7 @@ class MaterialDocumentService {
 
                 batchStockMap.set(`${Material}-${Plant}-${StorageLocation}`, validStocks);
             } catch (error) {
-                console.error(`[MaterialDocumentService] 查询物料 ${Material} 批次库存失败:`, error.message);
+                console.error(`[MaterialDocumentService] 物料 ${Material} 工厂 ${Plant} 库位 ${StorageLocation || ''} 没有批次库存:`, error.message);
                 batchStockMap.set(`${Material}-${Plant}-${StorageLocation}`, []);
             }
         }

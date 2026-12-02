@@ -125,12 +125,11 @@ class DeliveryOrderItemUpdateService {
             if ((zrfcid === 'SD04' && canum === 120) || 
                 (zrfcid === 'SD07' && canum === 30) || 
                 zrfcid === 'SD09' || 
-                (zrfcid === 'SD10' && (canum === 30 || canum === 130)) ||
-                (zrfcid === 'SD11' && canum === 130)) {
+                (zrfcid === 'SD10' && (canum === 30 || canum === 130))) {
                 apiPath = '/sap/opu/odata/sap/API_INBOUND_DELIVERY_SRV;v=0002';
                 itemEntity = 'A_InbDeliveryItem';
                 isInboundDelivery = true; // 设置为内向交货单
-            } else if (((zrfcid === 'SD07' && canum === 80) || (zrfcid === 'SD11' && canum === 62) || (zrfcid === 'SD02' && canum === 50)) && salesOrderType === 'CBRE') {
+            } else if (((zrfcid === 'SD07' && canum === 80) || (zrfcid === 'SD11') || (zrfcid === 'SD02' && canum === 50)) && salesOrderType === 'CBRE') {
                 apiPath = '/sap/opu/odata/sap/API_CUSTOMER_RETURNS_DELIVERY_SRV;v=2';
                 itemEntity = 'A_ReturnsDeliveryItem';
             } else {
@@ -263,18 +262,18 @@ class DeliveryOrderItemUpdateService {
                                 updateData.StorageLocation = poStorageLocation;
                             }
                         }
-                    } else if (zrfcid === 'SD04' && canum === 80) {
+                    } else if ((zrfcid === 'SD04' && canum === 80) || (zrfcid === 'SD11' && canum === 140)) {
                         // SD04 80：取业务表的收货库存地点
                         if (businessData.ReceivingStorageLocation || businessData.StorageLocation) {
                             updateData.StorageLocation = businessData.ReceivingStorageLocation || businessData.StorageLocation;
                         }
-                    } else if (zrfcid === 'SD11' && canum === 90) {
-                        // SD11 90：取步骤配置表的库存地点 umlgo
+                    } else if (zrfcid === 'SD11' && canum === 50) {
+                        // SD11：取步骤配置表的库存地点 umlgo
                         if (mptStepConfig?.umlgo) {
                             updateData.StorageLocation = mptStepConfig.umlgo;
                         }
-                    } else if ((zrfcid === 'SD11' && canum === 62) || (zrfcid === 'SD02' && canum === 50)) {
-                        // SD11 62 / SD02 50：优先取步骤配置表 lgort，取不到再取业务表库存地点/收货库存地点
+                    } else if (zrfcid === 'SD02' && canum === 50) {
+                        // SD02 50：优先取步骤配置表 lgort，取不到再取业务表库存地点/收货库存地点
                         const storageLocation = mptStepConfig?.lgort || businessData.StorageLocation || businessData.ReceivingStorageLocation;
                         if (storageLocation) {
                             updateData.StorageLocation = storageLocation;

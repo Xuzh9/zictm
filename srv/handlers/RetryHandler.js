@@ -114,8 +114,9 @@ class RetryHandler {
             } else {
                 // 同步执行重推（传递 zdfjy、id 和 processConfig）
                 console.log('[RetryHandler.retry] 开始同步重推');
+                const retryStart = Date.now();
                 result = await this.processor.processWithLogId(zrfcLogid, zrfcid, failedStepNum, true, zdfjy, id, processConfig, null, null, null, true);
-                console.log('[RetryHandler.retry] 同步重推完成, result:', result);
+                console.log('[RetryHandler.retry] 同步重推完成, result:', result, ', 耗时:', (Date.now() - retryStart) + 'ms');
             }
 
             // 返回结果

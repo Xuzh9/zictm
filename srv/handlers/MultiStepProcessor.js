@@ -8,98 +8,6 @@ class MultiStepProcessor {
     }
 
     /**
-     * 准备前置数据（校验 + 保存 HeadLog + 业务表 + 初始 MultistepLog）
-     * 在调用步骤执行前由 MultiStepInvoker 调用
-     * @param {string} zrfcLogid - 多步ID
-     * @param {string} zrfcid - 业务流程ID
-     * @param {Object} processConfig - 业务流程配置
-     * @param {Array} businessTable1 - 业务表1数据
-     * @param {Array} businessTable2 - 业务表2数据
-     * @param {Array} businessTable3 - 业务表3数据
-     * @param {string} zdfjy - 多方交易类型ID
-     * @param {string} id - ApiInputLog的ID
-     * @param {boolean} isRetry - 是否为重推
-     * @returns {Promise<Object>} 准备结果 { code, message, steps }
-     */
-    async prepareProcessing(zrfcLogid, zrfcid, processConfig, businessTable1, businessTable2, businessTable3, zdfjy = null, id = null, isRetry = false) {
-        const executionAt = new Date();
-
-        try {
-            // 1. 获取步骤配置（只读，在事务外）
-            const steps = await this.getSteps(zrfcid);
-            if (!steps || steps.length === 0) {
-                const errorMsg = `未找到步骤配置: zrfcid=${zrfcid}`;
-                console.error('[MultiStepProcessor.prepareProcessing]', errorMsg);
-                return { code: 'E', message: errorMsg, steps: [] };
-            }
-            const firstStepCanum = String(steps[0].canum);
-
-            // 2. 校验业务数据（只读，在事务外）
-            if (processConfig && !isRetry) {
-                const validateResult = await this.validateBusinessDataBeforeInsert(processConfig, businessTable1, businessTable2, businessTable3);
-                if (!validateResult.valid) {
-                    const errorMsg = validateResult.error;
-                    console.error('[MultiStepProcessor.prepareProcessing]', errorMsg);
-                    return { code: 'E', message: errorMsg, steps: [] };
-                }
-            }
-
-            // 3. 三张表操作放在同一个事务：业务表 + HeadLog(P) + 第一步日志(P)
-            if (!isRetry && processConfig) {
-                await cds.tx(async (tx) => {
-                    // 3a. 插入业务表数据
-                    await this.insertBusinessDataByConfigWithTx(tx, processConfig, businessTable1, businessTable2, businessTable3, zrfcid, zrfcLogid, zdfjy);
-                    console.log('[MultiStepProcessor.prepareProcessing] 业务表插入成功');
-
-                    // 3b. 保存 HeadLog（进行中）
-                    await tx.run(
-                        INSERT.into(cds.entities['com.sap.zictm.MultistepHeadLog']).entries({
-                            zrfc_logid: zrfcLogid,
-                            zrfcid: zrfcid,
-                            zdfjy: zdfjy || null,
-                            objkey: '',
-                            code: 'P',
-                            message: '处理中',
-                            executionAt: executionAt,
-                            lastExecutionAt: executionAt,
-                            id: id || null
-                        })
-                    );
-                    console.log('[MultiStepProcessor.prepareProcessing] HeadLog 保存成功');
-
-                    // 3c. 保存第一步日志（占位，状态P）
-                    await tx.run(
-                        INSERT.into(cds.entities['com.sap.zictm.MultistepLog']).entries({
-                            zrfc_logid: zrfcLogid,
-                            canum: firstStepCanum,
-                            zrfcid: zrfcid,
-                            code: 'P',
-                            message: '待执行',
-                            objkey: '',
-                            objtype: '',
-                            description: steps[0]?.description || '',
-                            executionTime: 0,
-                            executionAt: executionAt,
-                            lastExecutionAt: executionAt,
-                            lastExecutionTime: 0,
-                            head_zrfc_logid: zrfcLogid
-                        })
-                    );
-                    console.log(`[MultiStepProcessor.prepareProcessing] 第一步日志保存成功, canum: ${firstStepCanum}`);
-                });
-            } else {
-                // 重推模式：只更新业务表，不创建新 HeadLog/StepLog
-                console.log('[MultiStepProcessor.prepareProcessing] 重推模式，跳过前置数据保存');
-            }
-
-            return { code: 'S', message: '前置数据保存成功', steps };
-        } catch (error) {
-            console.error('[MultiStepProcessor.prepareProcessing] 异常:', error);
-            return { code: 'E', message: error.message || '前置数据保存失败', steps: [] };
-        }
-    }
-
-    /**
      * 处理多步流程
      * @param {string} zrfcLogid - 多步ID
      * @param {string} zrfcid - 业务流程ID
@@ -113,128 +21,129 @@ class MultiStepProcessor {
      * @param {Array} businessTable3 - 业务表3数据
      * @returns {Promise<Object>} 处理结果
      */
-    async processWithLogId(zrfcLogid, zrfcid, startStepNum = null, isRetry = false, zdfjy = null, id = null, processConfig = null, businessTable1 = null, businessTable2 = null, businessTable3 = null, skipPreparation = false) {
+    async processWithLogId(zrfcLogid, zrfcid, startStepNum = null, isRetry = false, zdfjy = null, id = null, processConfig = null, businessTable1 = null, businessTable2 = null, businessTable3 = null) {
         console.log('[MultiStepProcessor.processWithLogId] 开始处理, zrfcLogid:', zrfcLogid, ', zrfcid:', zrfcid, ', zdfjy:', zdfjy, ', id:', id);
         let lastObjKey = '';
         let lastMessage = '';
         let lastCode = '';
-        let lastStepCanum = null;
         
         try {
             // 定义执行时间
             const executionAt = new Date();
-            let steps;
-            let firstStepCanum = '0';
             
-            if (!skipPreparation) {
-                // 1. 获取步骤配置（只读，在事务外）
-                steps = await this.getSteps(zrfcid);
-                if (steps && steps.length > 0) {
-                    firstStepCanum = String(steps[0].canum);
-                }
-                if (!steps || steps.length === 0) {
-                    const errorMsg = `未找到步骤配置: zrfcid=${zrfcid}`;
-                    console.error('[MultiStepProcessor.processWithLogId]', errorMsg);
-                    return { code: 'E', message: errorMsg, zrfcLogid };
-                }
+            // 1. 先获取步骤配置（校验在插入数据之前，避免无效数据插入）
+            const steps = await this.getSteps(zrfcid);
+            if (!steps || steps.length === 0) {
+                const errorMsg = `未找到步骤配置: zrfcid=${zrfcid}`;
+                console.error('[MultiStepProcessor.processWithLogId]', errorMsg);
                 
-                // 2. 校验业务数据（只读，在事务外）
-                if (processConfig && !isRetry) {
-                    const validateResult = await this.validateBusinessDataBeforeInsert(processConfig, businessTable1, businessTable2, businessTable3);
-                    if (!validateResult.valid) {
-                        const errorMsg = validateResult.error;
-                        console.error('[MultiStepProcessor.processWithLogId]', errorMsg);
-                        return { code: 'E', message: errorMsg, zrfcLogid };
-                    }
-                }
-                
-                // 3. 三张表操作放在同一个事务：业务表 + HeadLog(P) + 第一步日志(P)
-                if (!isRetry && processConfig) {
-                    await cds.tx(async (tx) => {
-                        // 3a. 插入业务表数据
-                        await this.insertBusinessDataByConfigWithTx(tx, processConfig, businessTable1, businessTable2, businessTable3, zrfcid, zrfcLogid, zdfjy);
-                        console.log('[MultiStepProcessor.processWithLogId] 业务表插入成功');
-
-                        // 3b. 保存 HeadLog（进行中）
-                        await tx.run(
-                            INSERT.into(cds.entities['com.sap.zictm.MultistepHeadLog']).entries({
-                                zrfc_logid: zrfcLogid,
-                                zrfcid: zrfcid,
-                                zdfjy: zdfjy || null,
-                                objkey: '',
-                                code: 'P',
-                                message: '处理中',
-                                executionAt: executionAt,
-                                lastExecutionAt: executionAt,
-                                id: id || null
-                            })
-                        );
-                        console.log('[MultiStepProcessor.processWithLogId] HeadLog 保存成功');
-
-                        // 3c. 保存第一步日志（占位，状态P）
-                        await tx.run(
-                            INSERT.into(cds.entities['com.sap.zictm.MultistepLog']).entries({
-                                zrfc_logid: zrfcLogid,
-                                canum: firstStepCanum,
-                                zrfcid: zrfcid,
-                                code: 'P',
-                                message: '待执行',
-                                objkey: '',
-                                objtype: '',
-                                description: steps[0]?.description || '',
-                                executionTime: 0,
-                                executionAt: executionAt,
-                                lastExecutionAt: executionAt,
-                                lastExecutionTime: 0,
-                                head_zrfc_logid: zrfcLogid
-                            })
-                        );
-                        console.log(`[MultiStepProcessor.processWithLogId] 第一步日志保存成功, canum: ${firstStepCanum}`);
-                    });
-                } else if (isRetry && processConfig && businessTable1 && Array.isArray(businessTable1) && businessTable1.length > 0) {
-                    // 重推模式：更新业务表（事务外，因为 HeadLog/StepLog 已存在）
-                    console.log('[MultiStepProcessor.processWithLogId] 重推时更新业务表数据');
-                    await this.updateBusinessDataByConfig(null, processConfig, businessTable1, businessTable2, businessTable3, zrfcid, zrfcLogid, zdfjy);
-                } else {
-                    console.log('[MultiStepProcessor.processWithLogId] 重推模式，跳过业务表更新');
-                }
-            } // end of skipPreparation block
-
-            // skipPreparation 时需要获取 steps（已由 prepareProcessing 保存了前置数据）
-            if (skipPreparation && (!steps || steps.length === 0)) {
-                steps = await this.getSteps(zrfcid);
-            }
-
-            // 重推时先把头表置为 P（执行中），步骤循环结束后由 finalizeHeadAndStepLog 原子更新为 S/E
-            if (isRetry) {
+                // 确保记录失败日志
                 try {
-                    await cds.run(
-                        UPDATE(cds.entities['com.sap.zictm.MultistepHeadLog'])
-                            .set({ code: 'P', message: '处理中（重推）', lastExecutionAt: executionAt })
-                            .where({ zrfc_logid: zrfcLogid })
-                    );
-                    console.log('[MultiStepProcessor] 重推开始，HeadLog 已置为 P:', zrfcLogid);
-                } catch (retryHeadError) {
-                    console.error('[MultiStepProcessor] 重推时重置 HeadLog 为 P 失败:', retryHeadError.message);
+                    await this.saveLog(null, zrfcLogid, zrfcid, '0', {
+                        code: 'E',
+                        message: errorMsg
+                    }, 0, new Date(), isRetry);
+                } catch (logError) {
+                    console.error('[MultiStepProcessor.processWithLogId] 保存失败日志失败:', logError.message);
+                }
+                
+                return {
+                    code: 'E',
+                    message: errorMsg,
+                    zrfcLogid
+                };
+            }
+            
+            // 1.1 统一校验业务数据（在插入日志之前校验）
+            // 只有在非重推时才校验业务数据
+            if (processConfig && !isRetry) {
+                const validateResult = await this.validateBusinessDataBeforeInsert(processConfig, businessTable1, businessTable2, businessTable3);
+                if (!validateResult.valid) {
+                    const errorMsg = validateResult.error;
+                    console.error('[MultiStepProcessor.processWithLogId]', errorMsg);
+                    
+                    // 确保记录失败日志
+                    try {
+                        await this.saveLog(null, zrfcLogid, zrfcid, '0', {
+                            code: 'E',
+                            message: errorMsg
+                        }, 0, new Date(), isRetry);
+                    } catch (logError) {
+                        console.error('[MultiStepProcessor.processWithLogId] 保存失败日志失败:', logError.message);
+                    }
+                    
+                    return {
+                        code: 'E',
+                        message: errorMsg,
+                        zrfcLogid
+                    };
                 }
             }
-
+            
+            // 2. 业务表数据先单独保存（在事务外执行，确保不管后续步骤是否成功，数据都能保存）
+            console.log('[MultiStepProcessor.processWithLogId] 先保存业务表数据（事务外）');
+            if (!isRetry && processConfig) {
+                try {
+                    await this.insertBusinessDataByConfig(processConfig, businessTable1, businessTable2, businessTable3, zrfcid, zrfcLogid, zdfjy);
+                    console.log('[MultiStepProcessor.processWithLogId] 业务表插入成功');
+                } catch (dbError) {
+                    // 业务表插入失败也要记录日志
+                    console.error('[MultiStepProcessor.processWithLogId] 业务表插入失败:', dbError.message);
+                    try {
+                        await this.saveLog(null, zrfcLogid, zrfcid, '0', {
+                            code: 'E',
+                            message: `业务表插入失败: ${dbError.message}`
+                        }, 0, new Date(), isRetry);
+                    } catch (logError) {
+                        console.error('[MultiStepProcessor.processWithLogId] 保存失败日志失败:', logError.message);
+                    }
+                    throw dbError; // 重新抛出异常，让上层处理
+                }
+            }
+            
+            // 2.1 如果是重推且传入了业务表数据（数组），需要更新业务表
+            // 只有传入实际的业务数据数组时才更新，前台重推不更新表
+            if (isRetry && processConfig && businessTable1 && Array.isArray(businessTable1) && businessTable1.length > 0) {
+                console.log('[MultiStepProcessor.processWithLogId] 重推时更新业务表数据');
+                await this.updateBusinessDataByConfig(null, processConfig, businessTable1, businessTable2, businessTable3, zrfcid, zrfcLogid, zdfjy);
+            } else if (isRetry) {
+                console.log('[MultiStepProcessor.processWithLogId] 重推时未传入业务数据，跳过业务表更新');
+            }
+            
+            // 3. 先保存 MultistepHeadLog（事务外，表示开始处理，状态为进行中 P）
+            console.log('[MultiStepProcessor.processWithLogId] 保存 MultistepHeadLog（事务外）');
+            await this.saveHeadLog(null, zrfcLogid, zrfcid, zdfjy, id, 'P', isRetry ? '执行中（重推）' : '执行中', executionAt);
+            
             // 4. 先查询该 zrfcLogid 的所有日志记录，提高效率
             const MultistepLog = cds.entities['com.sap.zictm.MultistepLog'];
-            let allLogs = [];
-            try {
-                allLogs = await cds.run(
-                    SELECT.from(MultistepLog).where({ zrfc_logid: zrfcLogid })
-                );
-            } catch (logQueryError) {
-                console.error('[MultiStepProcessor.processWithLogId] 查询已有日志失败:', logQueryError.message);
-                // 查询失败时继续执行，步骤会重新保存日志
-            }
+            let allLogs = await cds.run(
+                SELECT.from(MultistepLog).where({ zrfc_logid: zrfcLogid })
+            );
             const logMap = {};
             for (const log of allLogs) {
                 logMap[log.canum] = log;
             }
-            
+
+            // 3.1 首次执行时，先插入第一步占位日志（P/待执行），让前端立即可见
+            // 重推时步骤日志已存在，不覆盖，跳过
+            if (!isRetry && steps.length > 0) {
+                const firstStep = steps[0];
+                const firstStepCanum = String(firstStep.canum);
+                if (!logMap[firstStepCanum]) {
+                    try {
+                        await this.saveLog(null, zrfcLogid, zrfcid, firstStepCanum, {
+                            code: 'P',
+                            message: '待执行',
+                            objkey: ''
+                        }, 0, executionAt, false, firstStep.objtype, firstStep.description);
+                        logMap[firstStepCanum] = { code: 'P' };
+                        console.log('[MultiStepProcessor] 第一步占位日志已插入, canum:', firstStepCanum);
+                    } catch (placeholderErr) {
+                        console.error('[MultiStepProcessor] 插入第一步占位日志失败:', placeholderErr.message);
+                    }
+                }
+            }
+
             console.log('[MultiStepProcessor] 开始执行步骤循环，步骤数:', steps.length);
             
             // 5. 按顺序执行每个步骤
@@ -243,6 +152,13 @@ class MultiStepProcessor {
                 
                 // 如果指定了起始步骤，跳过之前的步骤
                 if (startStepNum !== null && step.canum < startStepNum) {
+                    // 重推从中间步骤开始时，前面的步骤不执行，但要把它们的 objkey 传递下来
+                    const skippedLog = logMap[step.canum];
+                    if (skippedLog) {
+                        lastObjKey = skippedLog.objkey || lastObjKey;
+                        lastMessage = skippedLog.message || lastMessage;
+                        lastCode = skippedLog.code || lastCode;
+                    }
                     console.log('[MultiStepProcessor] 跳过步骤（小于起始步骤）:', step.canum);
                     continue;
                 }
@@ -254,10 +170,9 @@ class MultiStepProcessor {
                 // 如果日志存在且执行成功（code 为 'S'），跳过该步骤
                 if (existingLog && (existingLog.code === 'S' || existingLog.code === 's')) {
                     // 更新上一步对象号、消息和代码，以便后续步骤使用
-                    lastObjKey = existingLog.objkey !== undefined ? existingLog.objkey : lastObjKey;
+                    lastObjKey = existingLog.objkey || lastObjKey;
                     lastMessage = existingLog.message || lastMessage;
                     lastCode = existingLog.code || lastCode;
-                    lastStepCanum = step.canum;
                     console.log('[MultiStepProcessor] 跳过步骤（已成功）:', step.canum);
                     continue;
                 }
@@ -272,10 +187,10 @@ class MultiStepProcessor {
                     executionResult = await this.executeStepWithTx(zrfcLogid, zrfcid, step, lastObjKey, zdfjy);
                     console.log('[MultiStepProcessor] 步骤执行结果:', step.canum, 'code:', executionResult.code);
                 } catch (stepError) {
-                    // 步骤执行抛出异常，标记为失败
+                    // 步骤执行抛出异常，标记为失败，保留原始错误消息
                     executionResult = {
                         code: 'E',
-                        message: `步骤执行异常: ${stepError.message}`,
+                        message: stepError.message || String(stepError),
                         objkey: ''
                     };
                     console.error('[MultiStepProcessor] 步骤执行异常:', step.canum, stepError.message);
@@ -286,22 +201,16 @@ class MultiStepProcessor {
                 
                 // 保存步骤日志（事务外保存，确保一定保存）
                 const logMessage = executionResult.message ? executionResult.message.substring(0, 500) : '';
-                try {
-                    await this.saveLog(null, zrfcLogid, zrfcid, step.canum, {
-                        ...executionResult,
-                        message: logMessage
-                    }, executionTime, stepExecutionAt, isRetry, step.objtype, step.description);
-                    console.log('[MultiStepProcessor] 步骤日志保存成功:', step.canum);
-                } catch (logError) {
-                    console.error(`[MultiStepProcessor] 步骤日志保存失败: ${step.canum}`, logError.message);
-                }
+                await this.saveLog(null, zrfcLogid, zrfcid, step.canum, {
+                    ...executionResult,
+                    message: logMessage
+                }, executionTime, stepExecutionAt, isRetry, step.objtype, step.description);
+                console.log('[MultiStepProcessor] 步骤日志保存成功:', step.canum);
                 
                 // 更新上一步对象号、消息和代码
-                // 注意：objkey 为空字符串时不继承上一步，直接留空
-                lastObjKey = executionResult.objkey !== undefined ? executionResult.objkey : lastObjKey;
+                lastObjKey = executionResult.objkey || lastObjKey;
                 lastMessage = executionResult.message || lastMessage;
                 lastCode = executionResult.code || lastCode;
-                lastStepCanum = step.canum;
                 
                 // 如果当前步骤失败，停止执行后续步骤
                 if (executionResult.code === 'E') {
@@ -312,58 +221,22 @@ class MultiStepProcessor {
                     // 使用 step.readsteps 获取上一步步骤编号
                     if (step.serviceName === 'SalesOrderAsyncResultService' && step.readsteps) {
                         console.log('[MultiStepProcessor] 将上一步骤', step.readsteps, '更新为失败状态');
-                        try {
-                            await this.saveLog(null, zrfcLogid, zrfcid, step.readsteps, {
-                                code: 'E',
-                                message: '后续步骤失败，需重新执行',
-                                objkey: ''
-                            }, 0, new Date(), isRetry);
-                        } catch (prevLogError) {
-                            console.error('[MultiStepProcessor] 更新上一步骤失败:', prevLogError.message);
-                        }
+                        await this.saveLog(null, zrfcLogid, zrfcid, step.readsteps, {
+                            code: 'E',
+                            message: '后续步骤失败，需重新执行',
+                            objkey: ''
+                        }, 0, new Date(), isRetry);
                     }
                     
-                    // 原子更新 HeadLog + 失败步骤日志（同一事务，确保一致性）
-                    try {
-                        await this.finalizeHeadAndStepLog(
-                            zrfcLogid, zrfcid, step.canum, 'E',
-                            lastMessage || '处理失败', lastObjKey, executionAt, id
-                        );
-                    } catch (finalizeError) {
-                        console.error('[MultiStepProcessor] 原子更新失败:', finalizeError.message, ', 尝试兜底...');
-                        try {
-                            await cds.run(
-                                UPDATE(cds.entities['com.sap.zictm.MultistepHeadLog'])
-                                    .set({ code: 'E', message: (lastMessage || '处理失败').substring(0, 500), lastExecutionAt: executionAt })
-                                    .where({ zrfc_logid: zrfcLogid })
-                            );
-                        } catch (fallbackError) {
-                            console.error('[MultiStepProcessor] HeadLog 兜底更新也失败:', fallbackError.message);
-                        }
-                    }
+                    // 更新 MultistepHeadLog 标记为失败
+                    await this.saveHeadLog(null, zrfcLogid, zrfcid, zdfjy, id, 'E', lastMessage || '处理失败', executionAt);
                     break;
                 }
             }
             
-            // 6. 如果所有步骤都成功，原子更新 HeadLog + 最后步骤日志（同一事务，确保一致性）
+            // 6. 如果所有步骤都成功，更新 MultistepHeadLog 为成功
             if (lastCode !== 'E') {
-                try {
-                    await this.finalizeHeadAndStepLog(
-                        zrfcLogid, zrfcid, lastStepCanum, 'S',
-                        lastMessage || '处理成功', lastObjKey, executionAt, id
-                    );
-                } catch (finalizeError) {
-                    console.error('[MultiStepProcessor.processWithLogId] 原子更新失败:', finalizeError.message, ', 尝试兜底...');
-                    try {
-                        await cds.run(
-                            UPDATE(cds.entities['com.sap.zictm.MultistepHeadLog'])
-                                .set({ code: 'S', message: (lastMessage || '处理成功').substring(0, 500), lastExecutionAt: executionAt })
-                                .where({ zrfc_logid: zrfcLogid })
-                        );
-                    } catch (fallbackError) {
-                        console.error('[MultiStepProcessor] HeadLog 兜底更新也失败:', fallbackError.message);
-                    }
-                }
+                await this.saveHeadLog(null, zrfcLogid, zrfcid, zdfjy, id, 'S', lastMessage || '处理成功', executionAt);
             }
 
             // 同步调用返回最终结果
@@ -374,32 +247,24 @@ class MultiStepProcessor {
                 objkey: lastObjKey
             };
         } catch (error) {
-            // 原子更新 HeadLog + 错误步骤日志（同一事务，确保一致性）
+            // 保存错误日志（确保日志一定能保存）
             const errorMessage = error.message ? error.message.substring(0, 500) : '未知错误';
             try {
-                await this.finalizeHeadAndStepLog(
-                    zrfcLogid, zrfcid, firstStepCanum, 'E',
-                    errorMessage, lastObjKey, new Date(), id
-                );
-                console.log(`[MultiStepProcessor.processWithLogId] 错误原子更新成功, zrfcLogid: ${zrfcLogid}`);
-            } catch (finalizeError) {
-                console.error(`[MultiStepProcessor.processWithLogId] 原子更新失败: ${finalizeError.message}, 尝试兜底...`);
-                // 兜底：直接用 cds.run 更新
-                try {
-                    const MultistepHeadLog = cds.entities['com.sap.zictm.MultistepHeadLog'];
-                    await cds.run(
-                        UPDATE(MultistepHeadLog)
-                            .set({
-                                code: 'E',
-                                message: errorMessage.substring(0, 500),
-                                lastExecutionAt: new Date()
-                            })
-                            .where({ zrfc_logid: zrfcLogid })
-                    );
-                    console.log('[MultiStepProcessor.processWithLogId] HeadLog 兜底更新成功');
-                } catch (fallbackError) {
-                    console.error('[MultiStepProcessor.processWithLogId] HeadLog 兜底更新也失败:', fallbackError.message);
-                }
+                await this.saveLog(null, zrfcLogid, zrfcid, '0', {
+                    code: 'E',
+                    message: errorMessage
+                }, 0, new Date(), isRetry);
+                console.log(`[MultiStepProcessor.processWithLogId] 错误日志保存成功, zrfcLogid: ${zrfcLogid}`);
+            } catch (logError) {
+                // 如果日志保存也失败，至少记录到控制台
+                console.error(`[MultiStepProcessor.processWithLogId] 错误日志保存失败: ${logError.message}, 原始错误: ${errorMessage}`);
+            }
+
+            // 更新头表为失败（与之前版本对齐，异常路径也要落头表状态）
+            try {
+                await this.saveHeadLog(null, zrfcLogid, zrfcid, zdfjy, id, 'E', errorMessage, new Date());
+            } catch (headError) {
+                console.error('[MultiStepProcessor.processWithLogId] 异常路径更新头表失败:', headError.message);
             }
 
             return {
@@ -566,54 +431,6 @@ class MultiStepProcessor {
     }
 
     /**
-     * 原子更新抬头日志和步骤日志（放在同一个事务中，确保一致性）
-     * @param {string} zrfcLogid - 多步ID
-     * @param {string} zrfcid - 业务流程ID
-     * @param {string} canum - 步骤编号
-     * @param {string} code - 状态码 (S:成功, E:失败)
-     * @param {string} message - 消息
-     * @param {string} objkey - 对象号
-     * @param {Date} executionAt - 执行时间
-     * @param {string} id - ApiInputLog 的 ID（重推时同步到抬头日志，可选）
-     */
-    async finalizeHeadAndStepLog(zrfcLogid, zrfcid, canum, code, message, objkey, executionAt, id = null) {
-        const MultistepHeadLog = cds.entities['com.sap.zictm.MultistepHeadLog'];
-        const MultistepLog = cds.entities['com.sap.zictm.MultistepLog'];
-        
-        await cds.tx(async (tx) => {
-            // 1. 更新抬头日志（重推时同步最新接口入参ID，id 为空则保留原值）
-            const headUpdate = {
-                code: code,
-                message: message ? message.substring(0, 500) : '',
-                lastExecutionAt: executionAt
-            };
-            if (id) {
-                headUpdate.id = id;
-            }
-            await tx.run(
-                UPDATE(MultistepHeadLog)
-                    .set(headUpdate)
-                    .where({ zrfc_logid: zrfcLogid })
-            );
-            
-            // 2. 更新最后一个步骤日志（跟抬头保持一致）
-            if (canum) {
-                await tx.run(
-                    UPDATE(MultistepLog)
-                        .set({ 
-                            code: code, 
-                            message: message ? message.substring(0, 500) : '',
-                            objkey: objkey || ''
-                        })
-                        .where({ zrfc_logid: zrfcLogid, canum: canum })
-                );
-            }
-        });
-        
-        console.log(`[MultiStepProcessor.finalizeHeadAndStepLog] 原子更新成功, zrfcLogid: ${zrfcLogid}, code: ${code}, canum: ${canum}`);
-    }
-
-    /**
      * 保存抬头日志（事务外保存）
      * @param {Object} [tx] - 事务对象（可选）
      * @param {string} zrfcLogid - 多步ID
@@ -633,18 +450,14 @@ class MultiStepProcessor {
             );
             
             if (existingHeadLog) {
-                // 更新现有记录（重推时同步最新接口入参ID，id 为空则保留原值）
-                const updateData = {
-                    code: code,
-                    message: message ? message.substring(0, 500) : '',
-                    lastExecutionAt: executionAt
-                };
-                if (id) {
-                    updateData.id = id;
-                }
+                // 更新现有记录
                 await currentTx.run(
                     UPDATE(MultistepHeadLog)
-                        .set(updateData)
+                        .set({
+                            code: code,
+                            message: message ? message.substring(0, 500) : '',
+                            lastExecutionAt: executionAt
+                        })
                         .where({ zrfc_logid: zrfcLogid })
                 );
             } else {
@@ -682,37 +495,37 @@ class MultiStepProcessor {
      * @returns {Promise<Object>} 执行结果
      */
     async executeStepWithTx(zrfcLogid, zrfcid, step, lastObjKey, zdfjy = null) {
-        return await cds.tx(async (tx) => {
-            const service = this.stepServiceFactory.getService(step.serviceName);
-            
-            if (!service) {
-                return {
-                    code: 'E',
-                    message: `服务类不存在: ${step.serviceName}`,
-                    objkey: ''
-                };
-            }
-
-            await service.initService(zrfcLogid, zrfcid, step.canum);
-            
-            const inputData = {
-                zrfcid,
-                canum: step.canum,
-                serviceName: step.serviceName,
-                readsteps: step.readsteps,
-                objkey: lastObjKey,
-                zrfcLogid,
-                zdfjy
-            };
-            
-            const result = await service.execute(inputData);
-            
+        // 注意：不再用 cds.tx 包裹
+        // Service.execute 内部调多次外部 HTTP，长事务会污染 CDS 连接池导致后续卡死
+        const service = this.stepServiceFactory.getService(step.serviceName);
+        
+        if (!service) {
             return {
-                code: result.code || 'S',
-                message: result.message || '执行成功',
-                objkey: result.objkey || ''
+                code: 'E',
+                message: `服务类不存在: ${step.serviceName}`,
+                objkey: ''
             };
-        });
+        }
+
+        await service.initService(zrfcLogid, zrfcid, step.canum);
+        
+        const inputData = {
+            zrfcid,
+            canum: step.canum,
+            serviceName: step.serviceName,
+            readsteps: step.readsteps,
+            objkey: lastObjKey,
+            zrfcLogid,
+            zdfjy
+        };
+        
+        const result = await service.execute(inputData);
+        
+        return {
+            code: result.code || 'S',
+            message: result.message || '执行成功',
+            objkey: result.objkey || ''
+        };
     }
     
     /**

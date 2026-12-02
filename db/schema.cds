@@ -363,6 +363,7 @@ entity DeliveryActualInfo {
     Material                  : String(40) @title: '物料编码';      // 物料编码
     StorageLocation           : String(4) @title: '实际发货库位';       // 实际发货库位
     ActualDeliveryQuantity    : Decimal(13,3) @title: '实际发货数量';   // 实际发货数量
+    DeliveryQuantityUnit      : String(3) @title: '实际发货数量单位';      // 实际发货数量单位
     Batch                     : String(10) @title: '实际批次';      // 实际批次
     ParentItem                : String(6) @title: '上层行项目号';       // 上层行项目号
     RefDocNo                  : String(10) @title: '参考单号';      // 参考单号

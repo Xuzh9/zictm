@@ -355,14 +355,13 @@ class DeliveryOrderPostingService {
         if ((zrfcid === 'SD04' && canum === 140) ||
             (zrfcid === 'SD07' && canum === 50) ||
             zrfcid === 'SD09' ||
-            (zrfcid === 'SD10' && (canum === 50 || canum === 150)) ||
-            (zrfcid === 'SD11' && canum === 150)) {
+            (zrfcid === 'SD10' && (canum === 50 || canum === 150))) {
             // 内向交货单过账API
             return {
                 csrfUrl: '/sap/opu/odata/sap/API_INBOUND_DELIVERY_SRV;v=0002/A_InbDeliveryHeader(\'{DeliveryDocument}\')',
                 postingUrl: '/sap/opu/odata/sap/API_INBOUND_DELIVERY_SRV;v=0002/PostGoodsReceipt?DeliveryDocument='
             };
-        } else if (((zrfcid === 'SD07' && canum === 100) || (zrfcid === 'SD10' && canum === 90) || (zrfcid === 'SD02' && canum === 60) || (zrfcid === 'SD11' && canum === 63)) && salesOrderType === 'CBRE') {
+        } else if (((zrfcid === 'SD07' && canum === 100) || (zrfcid === 'SD10' && canum === 90) || (zrfcid === 'SD02' && canum === 60) || (zrfcid === 'SD11')) && salesOrderType === 'CBRE') {
             // 退货交货单过账API    
             return {
                 csrfUrl: '/sap/opu/odata/sap/API_CUSTOMER_RETURNS_DELIVERY_SRV;v=2/A_ReturnsDeliveryHeader(\'{DeliveryDocument}\')',

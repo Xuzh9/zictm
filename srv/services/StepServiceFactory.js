@@ -20,6 +20,7 @@ const InboundDeliveryPutawayService = require('./InboundDeliveryPutawayService')
 const DeliveryOrderBatchSplitService = require('./DeliveryOrderBatchSplitService');
 const SalesOrderAsyncCreateService = require('./SalesOrderAsyncCreateService');
 const SalesOrderAsyncResultService = require('./SalesOrderAsyncResultService');
+const SupplierInvoiceCheckService = require('./SupplierInvoiceCheckService');
 
 class StepServiceFactory {
     constructor() {
@@ -83,6 +84,8 @@ class StepServiceFactory {
                 return new SalesOrderAsyncCreateService();
             case 'SalesOrderAsyncResultService':
                 return new SalesOrderAsyncResultService();
+            case 'SupplierInvoiceCheckService':
+                return new SupplierInvoiceCheckService();
             default:
                 // 未知的服务类
                 return null;

@@ -111,7 +111,7 @@ class SalesOrderAsyncCreateService {
             const apiConfig = this.getApiConfig(businessDataList[0]?.SalesOrderType);
             console.log('[SalesOrderAsyncCreateService] 销售订单类型:', businessDataList[0]?.SalesOrderType, ', API配置:', apiConfig);
 
-            const salesOrderData = await this.buildSalesOrderData(businessDataList, mptStepConfig, apiConfig, zrfcid);
+            const salesOrderData = await this.buildSalesOrderData(businessDataList, mptStepConfig, apiConfig, zrfcid, canum);
             
             console.log('[SalesOrderAsyncCreateService] 请求数据:', JSON.stringify(salesOrderData, null, 2));
 
@@ -344,7 +344,7 @@ class SalesOrderAsyncCreateService {
         }
     }
 
-    async buildSalesOrderData(businessDataList, mptStepConfig, apiConfig, zrfcid) {
+    async buildSalesOrderData(businessDataList, mptStepConfig, apiConfig, zrfcid, canum) {
         if (!businessDataList || businessDataList.length === 0) {
             return {};
         }
@@ -409,9 +409,14 @@ class SalesOrderAsyncCreateService {
                         }
                     }
                 } else {
+                    // SD11 canum=100 用 PMP0 条件类型并取计算单价 calcPrice，其他流程用 ZP10 + NetAmount
+                    const isSD11CalcPrice = (zrfcid === 'SD11' && canum === 100);
+                    const rateAmount = isSD11CalcPrice
+                        ? (parseFloat(item.calcPrice) || 0)
+                        : (parseFloat(item.NetAmount) || 0);
                     pricingElements.push({
-                        ConditionType: "ZP10",
-                        ConditionRateAmount: parseFloat(item.NetAmount) || 0,
+                        ConditionType: isSD11CalcPrice ? "PMP0" : "ZP10",
+                        ConditionRateAmount: rateAmount,
                         ConditionCurrency: item.ItemTransactionCurrency
                     });
                 }
@@ -501,13 +506,20 @@ class SalesOrderAsyncCreateService {
 
         let salesOrderData = {
             [apiConfig.orderTypeField]: apiConfig.orderTypeValue || salesOrderType || '',
-            SalesOrganization: mainData.SalesOrganization || mptStepConfig?.vkorg || "",
-            SalesOffice: mainData.SalesOffice || "",
+            // SD11 canum=100 销售组织固定取步骤配置
+            SalesOrganization: (zrfcid === 'SD11' && canum === 100)
+                ? (mptStepConfig?.vkorg || "")
+                : (mainData.SalesOrganization || mptStepConfig?.vkorg || ""),
+            // SD11 canum=100 不赋值销售办事处
+            ...(zrfcid === 'SD11' && canum === 100 ? {} : { SalesOffice: mainData.SalesOffice || "" }),
             // 销售组：仅当业务数据有值时才传，避免空值覆盖
             ...(mainData.SalesGroup ? { SalesGroup: mainData.SalesGroup } : {}),
             DistributionChannel: (zrfcid === 'SD01' || zrfcid === 'SD05' || zrfcid === 'SD06' || zrfcid === 'SD12') ? (mainData.DistributionChannel || mptStepConfig?.vtweg || "") : (mptStepConfig?.vtweg || ""),
             OrganizationDivision: (zrfcid === 'SD01' || zrfcid === 'SD05' || zrfcid === 'SD06' || zrfcid === 'SD12') ? (mainData.OrganizationDivision || mptStepConfig?.spart || "00") : (mptStepConfig?.spart || "00"),
-            SoldToParty: (zrfcid === 'SD01' || zrfcid === 'SD05' || zrfcid === 'SD06' || zrfcid === 'SD12') ? (mainData.SalesDistrict || mptStepConfig?.kunnr || "") : (mainData.Customer || mptStepConfig?.kunnr || ""),
+            // SD11 canum=100 售达方固定取步骤配置的客户
+            SoldToParty: (zrfcid === 'SD11' && canum === 100)
+                ? (mptStepConfig?.kunnr || "")
+                : ((zrfcid === 'SD01' || zrfcid === 'SD05' || zrfcid === 'SD06' || zrfcid === 'SD12') ? (mainData.SalesDistrict || mptStepConfig?.kunnr || "") : (mainData.Customer || mptStepConfig?.kunnr || "")),
             PurchaseOrderByCustomer: (zrfcid === 'SD01' || zrfcid === 'SD05' || zrfcid === 'SD06' || zrfcid === 'SD12') ? (mainData.PIOrder || "") : (mainData.SalesOrder || ""),
             TransactionCurrency: mainData.TransactionCurrency || "",
             YY1_FD_ZDFJY_SDH: (zrfcid === 'SD01' || zrfcid === 'SD05' || zrfcid === 'SD06' || zrfcid === 'SD12') ? (mainData.YY1_FD_ZDFJY || mptStepConfig?.zdfjy || "") : (mptStepConfig?.zdfjy || ""),

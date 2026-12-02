@@ -557,6 +557,22 @@ module.exports = cds.service.impl(async function () {
         system: '数帝'
       }));
 
+      // 相同 zxsf+zfcf 可能同时配置 SD04 和 SD11 两条：
+      // 查到 SD04 且为 CBRE（退货）时，按 zrfcid='SD11' 补查，改取 SD11 的配置（含对应 zdfjy）
+      if (mptConfig && mptConfig.zrfcid === 'SD04' && firstData.SalesOrderType === 'CBRE') {
+        const sd11Config = await cds.run(SELECT.one(MPTTypeConfig)
+        .columns(['zrfcid', 'zdfjy'])
+        .where({
+          zxsf: firstData.SalesOrganization,
+          zfcf: firstData.ReceivingPlant,
+          zrfcid: 'SD11',
+          system: '数帝'
+        }));
+        if (sd11Config) {
+          mptConfig = sd11Config;
+        }
+      }
+
       if (!mptConfig) {
         errors.push(`未找到多方交易类型配置：SalesOrganization=${firstData.SalesOrganization}, ReceivingPlant=${firstData.ReceivingPlant}`);
       }
@@ -594,7 +610,7 @@ module.exports = cds.service.impl(async function () {
     const MultiStepInvoker = require('./handlers/MultiStepInvoker');
     const invoker = new MultiStepInvoker();
     
-    // 根据条件决定 zrfcid：SD04 + CBRE 则使用 SD11
+    // 根据条件决定 zrfcid：SD04 + CBRE 则使用 SD11（上面已补查到 SD11 配置时，这里直接取 mptConfig.zrfcid）
     const targetZrfcid = (mptConfig.zrfcid === 'SD04' && firstData.SalesOrderType === 'CBRE') ? 'SD11' : mptConfig.zrfcid;
     console.log(`[SDService.TrCreate] 判断 zrfcid - mptConfig.zrfcid: ${mptConfig.zrfcid}, SalesOrderType: ${firstData.SalesOrderType}, targetZrfcid: ${targetZrfcid}`);
     

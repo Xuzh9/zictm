@@ -7,55 +7,83 @@ class CommonUtils {
     }
 
     /**
-     * 带重试机制的 HTTP 请求（自动处理 503 错误）
+     * 带重试机制的 HTTP 请求（自动处理 5xx + 网络超时 + 连接重置）
+     * 4xx（含 404 数据不存在）不重试，调用方需在业务层将其视为"校验通过"
      * @param {Object} destinationConfig - 目的地配置
      * @param {Object} requestConfig - 请求配置
-     * @param {number} maxRetries - 最大重试次数（默认 10）
-     * @param {number} retryDelay - 重试间隔毫秒（默认 10000）
+     * @param {number} maxRetries - 最大重试次数（默认 3）
+     * @param {number} retryDelay - 重试间隔毫秒（默认 5000）
+     * @param {number} timeout - 单次请求超时毫秒（默认 60000），防止 SAP 无响应时永久挂起
      * @returns {Promise<Object>} - 请求结果
      */
-    async executeHttpRequestWithRetry(destinationConfig, requestConfig, maxRetries = 10, retryDelay = 10000) {
+    async executeHttpRequestWithRetry(destinationConfig, requestConfig, maxRetries = 3, retryDelay = 5000, timeout = 60000) {
         let lastError = null;
-        
+
+        // 强制超时包装：独立于 SDK 内部 timeout，确保请求绝不会永久挂起
+        const withTimeout = (promise, ms, label) =>
+            Promise.race([
+                promise,
+                new Promise((_, reject) =>
+                    setTimeout(() => reject(Object.assign(new Error(`请求强制超时(${label}): ${ms}ms 未响应`), { code: 'FORCE_TIMEOUT' })), ms)
+                )
+            ]);
+
         for (let attempt = 1; attempt <= maxRetries; attempt++) {
+            const method = requestConfig.method || 'GET';
+            const url = requestConfig.url || '';
+            const attemptStart = Date.now();
             try {
-                const result = await executeHttpRequest(destinationConfig, requestConfig);
-                
-                // 检查是否是 503 错误
-                if (result.status === 503) {
-                    console.warn(`[CommonUtils.executeHttpRequestWithRetry] HTTP 503 错误，第 ${attempt} 次尝试，等待 ${retryDelay}ms 后重试...`);
-                    
+                console.log(`[CommonUtils.executeHttpRequestWithRetry] 请求开始: ${method} ${url} (第 ${attempt}/${maxRetries} 次, timeout=${timeout}ms)`);
+                // 双层超时：SDK 内部 timeout + Promise.race 强制超时
+                const sdkPromise = executeHttpRequest(
+                    destinationConfig,
+                    { ...requestConfig, timeout }
+                );
+                const result = await withTimeout(sdkPromise, timeout, `${method} ${url}`);
+                const duration = Date.now() - attemptStart;
+                const status = result.status;
+
+                console.log(`[CommonUtils.executeHttpRequestWithRetry] 请求完成: ${method} ${url} -> ${status} (耗时 ${duration}ms)`);
+
+                // 5xx 服务器错误 → 重试；重试完也直接 return result，让业务层解析 SAP 原始错误
+                if (status >= 500 && status < 600) {
                     if (attempt < maxRetries) {
+                        console.warn(`[CommonUtils.executeHttpRequestWithRetry] HTTP ${status} 错误，第 ${attempt} 次，${retryDelay}ms 后重试...`);
                         await new Promise(resolve => setTimeout(resolve, retryDelay));
                         continue;
                     }
-                    
-                    // 最后一次尝试仍然失败
-                    lastError = new Error(`HTTP 503 Service Unavailable (重试 ${maxRetries} 次后仍失败)`);
-                    lastError.status = 503;
-                    lastError.data = result.data;
-                    throw lastError;
+                    console.warn(`[CommonUtils.executeHttpRequestWithRetry] HTTP ${status} 重试 ${maxRetries} 次仍失败，直接返回`);
                 }
-                
+
+                // 2xx / 4xx / 5xx → 全部直接返回（validateStatus:true 时 4xx/5xx 都能走到这里）
                 return result;
             } catch (error) {
-                // 检查是否是 503 错误（可能在 catch 中捕获）
-                if (error.status === 503 || error.message?.includes('503')) {
-                    console.warn(`[CommonUtils.executeHttpRequestWithRetry] HTTP 503 错误，第 ${attempt} 次尝试，等待 ${retryDelay}ms 后重试...`);
-                    
+                const duration = Date.now() - attemptStart;
+                const status = error.status || error.response?.status || 0;
+                const isTimeout = error.code === 'FORCE_TIMEOUT'
+                    || error.code === 'ECONNABORTED'
+                    || error.code === 'ETIMEDOUT'
+                    || error.message?.toLowerCase().includes('timeout')
+                    || error.message?.toLowerCase().includes('etimedout')
+                    || error.message?.toLowerCase().includes('connection reset');
+                const isRetryable = isTimeout || (status >= 500 && status < 600);
+
+                console.error(`[CommonUtils.executeHttpRequestWithRetry] 请求异常: ${method} ${url}, 第 ${attempt} 次, 耗时 ${duration}ms, status=${status || 'N/A'}, isTimeout=${isTimeout}, 错误: ${error.message}`);
+
+                if (isRetryable) {
                     if (attempt < maxRetries) {
+                        console.warn(`[CommonUtils.executeHttpRequestWithRetry] ${isTimeout ? '网络超时/强制超时' : `HTTP ${status}`}，第 ${attempt} 次，${retryDelay}ms 后重试...`);
                         await new Promise(resolve => setTimeout(resolve, retryDelay));
                         lastError = error;
                         continue;
                     }
                 }
-                
-                // 非 503 错误直接抛出
+
+                // 非重试性错误（404/400 CSRF 缺失/SAP 业务报错 等）立即抛出
                 throw error;
             }
         }
-        
-        // 所有重试都失败
+
         throw lastError || new Error('HTTP 请求失败');
     }
 

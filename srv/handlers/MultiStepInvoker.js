@@ -3,7 +3,6 @@ const { SELECT, INSERT, UPDATE, DELETE } = cds.ql;
 const MultiStepProcessor = require('./MultiStepProcessor');
 const CommonUtils = require('./CommonUtils');
 const RetryHandler = require('./RetryHandler');
-const ApiInputLogHelper = require('./ApiInputLogHelper');
 
 class MultiStepInvoker {
     constructor() {
@@ -47,14 +46,6 @@ class MultiStepInvoker {
             if (!processConfig) {
                 result.code = 'E';
                 result.message = `业务流程配置不存在: ${zrfcid}`;
-                // 回写 ApiInputLog 状态为 E
-                if (id) {
-                    try {
-                        await ApiInputLogHelper.updateApiInputLog(id, 'E', result.message);
-                    } catch (updateErr) {
-                        console.error('[MultiStepInvoker.process] 更新 ApiInputLog 失败:', updateErr.message);
-                    }
-                }
                 return result;
             }
             
@@ -66,19 +57,11 @@ class MultiStepInvoker {
                 console.log('[MultiStepInvoker.process] 发现已存在的记录，先更新业务表数据再执行重推, existingZrfcLogid:', existingZrfcLogid);
                 zrfcLogid = existingZrfcLogid;
                 isRetry = true;
-
-                // 写入接口入参与多步日志关系表
-                await this.insertApiMultistepRel(id, zrfcLogid);
-
+                
                 // 更新业务表数据（覆盖更新）
                 await this.updateBusinessDataByConfig(processConfig, businessTable1, businessTable2, businessTable3, zrfcid, zrfcLogid, zdfjy);
                 
-                // 回写 ApiInputLog 为 S（重推前置数据已更新成功）
-                if (id) {
-                    await ApiInputLogHelper.updateApiInputLog(id, 'S', '重推前置数据保存成功');
-                }
-                
-                // 调用 RetryHandler 的 retry 方法
+                // 调用 RetryHandler 的 retry 方法（传递 id 和 zdfjy）
                 const retryResult = await this.retryHandler.retry(zrfcLogid, id, zdfjy);
                 result.code = retryResult.code;
                 result.message = retryResult.message;
@@ -89,30 +72,13 @@ class MultiStepInvoker {
                 zrfcLogid = this.generateZrfcLogid();
                 console.log('[MultiStepInvoker.process] 生成的 zrfcLogid:', zrfcLogid);
                 
-                // 前置数据保存（校验 + HeadLog + 业务表 + 初始 MultistepLog）
-                const prepareResult = await this.processor.prepareProcessing(zrfcLogid, zrfcid, processConfig, businessTable1, businessTable2, businessTable3, zdfjy, id, false);
-                
-                if (prepareResult.code !== 'S') {
-                    result.code = 'E';
-                    result.message = prepareResult.message;
-                    return result;
-                }
-
-                // 写入接口入参与多步日志关系表
-                await this.insertApiMultistepRel(id, zrfcLogid);
-
-                // 前置数据保存成功 → 回写 ApiInputLog 为 S → 返回给外围系统
-                if (id) {
-                    await ApiInputLogHelper.updateApiInputLog(id, 'S', prepareResult.message);
-                }
-                
                 // 根据 isAsync 字段判断同步还是异步调用
                 if (processConfig.isAsync) {
                     this.executeAsync(zrfcid, zrfcLogid, zdfjy, null, false, id, processConfig, businessTable1, businessTable2, businessTable3);
-                    result.message = '前置数据保存成功，异步处理中';
+                    result.message = '异步调用成功，正在处理中';
                 } else {
-                    // 同步调用：跳过前置步骤（已由 prepareProcessing 完成）
-                    const processorResult = await this.processor.processWithLogId(zrfcLogid, zrfcid, null, false, zdfjy, id, processConfig, businessTable1, businessTable2, businessTable3, true);
+                    // 将业务表数据传递给 MultiStepProcessor，由其统一保存业务表和 MultistepLog
+                    const processorResult = await this.processor.processWithLogId(zrfcLogid, zrfcid, null, false, zdfjy, id, processConfig, businessTable1, businessTable2, businessTable3);
                     result.code = processorResult.code;
                     result.message = processorResult.message ? processorResult.message.substring(0, 500) : '执行成功';
                     result.objkey = processorResult.objkey || '';
@@ -124,20 +90,11 @@ class MultiStepInvoker {
             const errorMessage = error.message ? error.message.substring(0, 500) : '未知错误';
             result.message = `系统错误: ${errorMessage}`;
             console.error(`业务数据处理异常: ${result.message}`, error);
-
-            // 回写 ApiInputLog 状态为 E
-            if (id) {
-                try {
-                    await ApiInputLogHelper.updateApiInputLog(id, 'E', errorMessage);
-                } catch (updateErr) {
-                    console.error('[MultiStepInvoker.process] 更新 ApiInputLog 失败:', updateErr.message);
-                }
-            }
         }
         
         result.zrfcLogid = zrfcLogid;
         result.message = result.message ? result.message.substring(0, 500) : '处理成功';
-
+            
         return result;
     }
     
@@ -213,34 +170,6 @@ class MultiStepInvoker {
     }
 
     /**
-     * 写入接口入参与多步日志关系表（ApiInputLog.id ↔ zrfc_logid，多个入参ID对应一个多步ID）
-     * 幂等：关系已存在时不重复写入，避免同一请求重复提交触发主键冲突
-     * @param {string} id - ApiInputLog 的 ID
-     * @param {string} zrfcLogid - 多步日志 ID
-     */
-    async insertApiMultistepRel(id, zrfcLogid) {
-        if (!id || !zrfcLogid) return;
-        try {
-            const ApiMultistepREL = cds.entities['com.sap.zictm.ApiMultistepREL'];
-            const existing = await cds.run(
-                SELECT.one.from(ApiMultistepREL).where({ id: id, zrfc_logid: zrfcLogid })
-            );
-            if (existing) {
-                console.log(`[MultiStepInvoker.insertApiMultistepRel] 关系已存在，跳过写入, id: ${id}, zrfc_logid: ${zrfcLogid}`);
-                return;
-            }
-
-            await cds.run(
-                INSERT.into(ApiMultistepREL).entries({ id: id, zrfc_logid: zrfcLogid })
-            );
-            console.log(`[MultiStepInvoker.insertApiMultistepRel] 关系写入成功, id: ${id}, zrfc_logid: ${zrfcLogid}`);
-        } catch (error) {
-            // 关系表写入失败不阻断主流程
-            console.error('[MultiStepInvoker.insertApiMultistepRel] 关系写入失败:', error.message);
-        }
-    }
-
-    /**
      * 异步执行多步处理
      * @param {string} zrfcid - 业务流程ID
      * @param {string} zrfcLogid - 日志ID
@@ -252,45 +181,30 @@ class MultiStepInvoker {
     executeAsync(zrfcid, zrfcLogid, zdfjy = null, startStepNum = null, isRetry = false, id = null, processConfig = null, businessTable1 = null, businessTable2 = null, businessTable3 = null) {
         setTimeout(async () => {
             try {
-                await this.processor.processWithLogId(zrfcLogid, zrfcid, startStepNum, isRetry, zdfjy, id, processConfig, businessTable1, businessTable2, businessTable3, true);
+                await this.processor.processWithLogId(zrfcLogid, zrfcid, startStepNum, isRetry, zdfjy, id, processConfig, businessTable1, businessTable2, businessTable3);
             } catch (error) {
                 console.error('异步处理异常:', error);
-                const errorMessage = error.message ? error.message.substring(0, 500) : '异步处理异常';
                 // 确保异步调用失败时也能保存日志
-                // 先尝试获取第一个步骤号，用于保存错误日志
-                let firstStepCanum = '0';
                 try {
-                    const StepConfig = cds.entities['com.sap.zictm.StepConfig'];
-                    const steps = await cds.run(
-                        SELECT.from(StepConfig)
-                            .where({ process_zrfcid: zrfcid })
-                            .orderBy('canum')
-                            .limit(1)
-                    );
-                    if (steps && steps.length > 0) {
-                        firstStepCanum = String(steps[0].canum);
-                    }
-                } catch (e) {
-                    console.warn('[MultiStepInvoker.executeAsync] 获取步骤配置失败，使用默认canum: 0');
-                }
-                // 原子更新 HeadLog + 错误步骤日志（同一事务，确保一致性）
-                try {
-                    await this.processor.finalizeHeadAndStepLog(
-                        zrfcLogid, zrfcid, firstStepCanum, 'E',
-                        errorMessage, '', new Date(), id
-                    );
-                    console.log(`[MultiStepInvoker.executeAsync] 异步错误原子更新成功, zrfcLogid: ${zrfcLogid}`);
-                } catch (finalizeError) {
-                    console.error(`[MultiStepInvoker.executeAsync] 原子更新失败: ${finalizeError.message}, 尝试兜底...`);
-                    try {
-                        await cds.run(
-                            UPDATE(cds.entities['com.sap.zictm.MultistepHeadLog'])
-                                .set({ code: 'E', message: errorMessage, lastExecutionAt: new Date() })
-                                .where({ zrfc_logid: zrfcLogid })
+                    const cds = require('@sap/cds');
+                    const { INSERT } = cds.ql;
+                    const MultistepLog = cds.entities['com.sap.zictm.MultistepLog'];
+                    await cds.tx(async (tx) => {
+                        await tx.run(
+                            INSERT.into(MultistepLog).entries({
+                                zrfc_logid: zrfcLogid,
+                                canum: '0',
+                                zrfcid: zrfcid,
+                                code: 'E',
+                                message: error.message ? error.message.substring(0, 500) : '异步处理异常',
+                                executionAt: new Date(),
+                                lastExecutionAt: new Date()
+                            })
                         );
-                    } catch (fallbackError) {
-                        console.error('[MultiStepInvoker.executeAsync] HeadLog 兜底更新也失败:', fallbackError.message);
-                    }
+                    });
+                    console.log(`[MultiStepInvoker.executeAsync] 异步处理失败日志保存成功, zrfcLogid: ${zrfcLogid}`);
+                } catch (logError) {
+                    console.error(`[MultiStepInvoker.executeAsync] 保存失败日志失败: ${logError.message}`);
                 }
             }
         }, 100);
@@ -347,7 +261,7 @@ class MultiStepInvoker {
     }
 
     /**
-     * 更新业务数据表（重推场景：先按 zrfc_logid 删除原数据，再批量插入新数据）
+     * 更新业务数据表（包含 zrfcid 和 zrfc_logid 字段，覆盖更新）
      * @param {string} tableName - 业务表名
      * @param {Array} data - 业务数据（已包含 zrfcid 和 zrfc_logid）
      */
@@ -365,25 +279,43 @@ class MultiStepInvoker {
                 return;
             }
 
-            if (!Array.isArray(data) || data.length === 0) {
-                console.warn('数据不是数组或为空');
+            // 获取表的主键字段
+            const keys = Object.keys(BusinessEntity.elements).filter(key => {
+                const element = BusinessEntity.elements[key];
+                return element && element.key;
+            });
+
+            if (keys.length === 0) {
+                console.warn('未找到业务表的主键字段');
                 return;
             }
 
-            // 取第一条数据的 zrfc_logid，删除该流程下的所有原数据
-            const zrfcLogid = data[0].zrfc_logid;
-            if (zrfcLogid) {
-                const deleteResult = await cds.run(
-                    DELETE.from(BusinessEntity).where({ zrfc_logid: zrfcLogid })
-                );
-                console.log(`[MultiStepInvoker.updateBusinessData] 删除表 ${tableName} 中 zrfc_logid=${zrfcLogid} 的原数据, 影响行数: ${deleteResult || 0}`);
-            }
+            // 执行批量更新（数据已包含 zrfcid 和 zrfc_logid）
+            if (Array.isArray(data) && data.length > 0) {
+                for (const item of data) {
+                    // 构建更新条件（使用主键）
+                    const whereConditions = {};
+                    for (const key of keys) {
+                        if (item[key] !== undefined) {
+                            whereConditions[key] = item[key];
+                        }
+                    }
 
-            // 批量插入新数据
-            await cds.run(
-                INSERT.into(BusinessEntity).entries(data)
-            );
-            console.log(`[MultiStepInvoker.updateBusinessData] 插入表 ${tableName} 新数据, 行数: ${data.length}`);
+                    if (Object.keys(whereConditions).length === 0) {
+                        console.warn('无法构建更新条件');
+                        continue;
+                    }
+
+                    // 执行更新
+                    await cds.run(
+                        UPDATE(BusinessEntity)
+                            .set(item)
+                            .where(whereConditions)
+                    );
+                }
+            } else {
+                console.warn('数据不是数组或为空');
+            }
         } catch (error) {
             console.error('更新业务数据失败:', error);
             throw error;

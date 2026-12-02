@@ -67,7 +67,7 @@ class DeliveryOrderQueryService {
 
             // 待查询单据号：
             // - SD07/SD09/SD10(canum=10)：从业务表 DeliveryActualInfo 取交货单号
-            // - 其他（含 SD11 canum=60 的参考销售订单号）：取上一步 objkey，补齐前导零 10 位
+            // - 其他取上一步 objkey，补齐前导零 10 位
             let queryDocument;
             if (zrfcid === 'SD07' || zrfcid === 'SD09' || (zrfcid === 'SD10' && canum === 10)) {
                 const DeliveryActualInfo = cds.entities['com.sap.zictm.DeliveryActualInfo'];
@@ -104,7 +104,7 @@ class DeliveryOrderQueryService {
 
             // SD11 canum=60 / SD02 canum=31：单据号为参考销售订单号，按 ReferenceSDDocument 查询退货交货单行项目
             // 其他：按供应商交货单号查询内向交货单
-            const queryResult = ((zrfcid === 'SD11' && canum === 60) || (zrfcid === 'SD02' && canum === 31))
+            const queryResult = ((zrfcid === 'SD11') || (zrfcid === 'SD02' && canum === 31))
                 ? await this.queryReturnsDeliveryByReference(queryDocument)
                 : await this.queryInboundDeliveryByReference(queryDocument);
 
@@ -164,7 +164,7 @@ class DeliveryOrderQueryService {
             );
             if (!businessData) return null;
 
-            if (zrfcid === 'SD07' || zrfcid === 'SD10' || zrfcid === 'SD11' ) {
+            if (zrfcid === 'SD07' || zrfcid === 'SD10' ) {
                 const PIDeliveryRel = cds.entities['com.sap.zictm.PIDeliveryRel'];
                 const piDeliveryRel = await cds.run(
                     SELECT.one.from(PIDeliveryRel)
@@ -383,7 +383,6 @@ class DeliveryOrderQueryService {
     }
 
     /**
-     * SD11 canum=60：按参考单据号（ReferenceSDDocument）查询退货交货单行项目
      * 注意：SD11 创建的是退货交货单（API_CUSTOMER_RETURNS_DELIVERY_SRV），外向交货单 API 中查不到
      * @param {string} referenceDocument - 参考单据号（已补前导零至 10 位）
      */
@@ -665,7 +664,7 @@ class DeliveryOrderQueryService {
                     const updateData = {};
 
                     if (inboundDelivery) {
-                        if (zrfcid === 'SD10' && canum === '10') {
+                        if (zrfcid === 'SD10' && canum === 10) {
                             updateData.InboundDeliveryNo2 = inboundDelivery.DeliveryDocument;
                             updateData.InboundDeliveryNoItem2 = inboundDelivery.DeliveryDocumentItem;
                         } else {
@@ -701,7 +700,7 @@ class DeliveryOrderQueryService {
                     };
 
                     if (inboundDelivery) {
-                        if (zrfcid === 'SD10' && canum === '10') {
+                        if (zrfcid === 'SD10' && canum === 10) {
                             insertData.InboundDeliveryNo2 = inboundDelivery.DeliveryDocument;
                             insertData.InboundDeliveryNoItem2 = inboundDelivery.DeliveryDocumentItem;
                         } else {
@@ -727,14 +726,17 @@ class DeliveryOrderQueryService {
      * 更新数帝单据关系表 SDDocRel 的交货单号/行号（无记录则新增）
      * - SD04：公司间内向交货单。以业务表主键 SalesOrder + SalesOrderItem 为键，
      *   通过 SDDocRel 中已有的 InterCompanyPurchaseOrder 匹配内向交货单的 ReferenceSDDocument
-     * - SD11 canum=60 / SD02 canum=31：退货交货单。通过退货交货单行项目的 ReferenceSDDocumentItem（销售订单行号）匹配
+     * - SD11 canum=120：公司间外向交货单，写 InterCompanyOutboundDelivery
+     * - SD11 canum=30、SD02 canum=31：对外外向交货单，写 ExternalOutboundDelivery
+     *   （均通过交货单行项目的 ReferenceSDDocumentItem（销售订单行号）匹配）
      */
     async updateSDDocRel(zrfcLogid, deliveryItems, zrfcid, canum) {
         try {
             console.log('[updateSDDocRel] 开始更新 SDDocRel, zrfcLogid:', zrfcLogid, 'zrfcid:', zrfcid, 'canum:', canum, '交货单行项目数量:', deliveryItems?.length);
 
-            // 是否退货交货单匹配（仅 SD11 canum=60 / SD02 canum=31）
-            const isReturnsDelivery = (zrfcid === 'SD11' && canum === 60) || (zrfcid === 'SD02' && canum === 31);
+            // 是否按对外/公司间外向交货单行项目匹配（SD11 canum=30/120、SD02 canum=31）
+            const isOutboundMatch = (zrfcid === 'SD11' && [30, 120].includes(canum))
+                || (zrfcid === 'SD02' && canum === 31);
 
             // 业务表从 ProcessConfig 获取（SD04/SD11 为 OutboundDelivery，SD02 按其配置）
             const businessTable = await this.commonUtils.getBusinessTableName(zrfcid, true);
@@ -787,7 +789,7 @@ class DeliveryOrderQueryService {
             const inboundByPO = new Map();
             const outboundByRefItem = new Map();
             (deliveryItems || []).forEach(item => {
-                if (isReturnsDelivery) {
+                if (isOutboundMatch) {
                     const refItem = String(item.ReferenceSDDocumentItem || '').padStart(6, '0');
                     if (refItem && !outboundByRefItem.has(refItem)) {
                         outboundByRefItem.set(refItem, item);
@@ -814,17 +816,25 @@ class DeliveryOrderQueryService {
 
                 let setData;
 
-                if (isReturnsDelivery) {
-                    // SD11 60 / SD02 31：按参考销售订单行号匹配退货交货单行项目，回写对外（退货）交货单
+                if (isOutboundMatch) {
+                    // SD11、SD02 31：按参考销售订单行号匹配外向交货单行项目
                     const sapItem = outboundByRefItem.get(String(biz.SalesOrderItem || '').padStart(6, '0'));
                     if (!sapItem) {
-                        console.warn('[updateSDDocRel] 未找到匹配的退货交货单行项目:', key);
+                        console.warn('[updateSDDocRel] 未找到匹配的外向交货单行项目:', key);
                         continue;
                     }
-                    setData = {
-                        ExternalOutboundDelivery: sapItem.DeliveryDocument,
-                        ExternalOutboundDeliveryItem: sapItem.DeliveryDocumentItem
-                    };
+                    // SD11 canum=120：公司间外向交货单；SD11 30、SD02 31：对外外向交货单
+                    if (zrfcid === 'SD11' && canum === 120) {
+                        setData = {
+                            InterCompanyOutboundDelivery: sapItem.DeliveryDocument,
+                            InterCompanyOutboundDeliveryItem: sapItem.DeliveryDocumentItem
+                        };
+                    } else {
+                        setData = {
+                            ExternalOutboundDelivery: sapItem.DeliveryDocument,
+                            ExternalOutboundDeliveryItem: sapItem.DeliveryDocumentItem
+                        };
+                    }
                 } else {
                     // 取该业务行对应的公司间采购订单号（SDDocRel 中已由 PurchaseOrderCreateService 写入）
                     const poNo = existingRel?.InterCompanyPurchaseOrder;

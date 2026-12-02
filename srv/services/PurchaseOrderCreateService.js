@@ -303,8 +303,8 @@ class PurchaseOrderCreateService {
         // 获取第一行数据作为主数据
         const mainData = businessDataList[0];
         
-        // 判断是否为退货场景
-        const isReturn = mainData.SalesOrderType === 'CBRE';
+        // 判断是否为退货场景（SD11 不按 CBRE 走退货逻辑）
+        const isReturn = zrfcid !== 'SD11' && mainData.SalesOrderType === 'CBRE';
         
         // 存储计算后的价格映射，用于后续更新 OutboundDelivery 表
         const itemPrices = [];
@@ -398,11 +398,13 @@ class PurchaseOrderCreateService {
 
             purchaseOrderItems.push({
                 PurchaseOrderItem: poItemNumber || "",
+                // SD11 退货采购订单：行项目标记为退货项目
+                ...(zrfcid === 'SD11' ? { IsReturnsItem: true } : {}),
                 Material: material,
                 Plant: isReturn ? (mptStepConfig?.lifnr || "") : (mptStepConfig?.umwrk || ""),
-                // 库存地点：SD11 只取业务表收货库存地点，其他流程优先取步骤配置 umlgo
+                // 库存地点：SD11 固定 CD01；其他流程优先取步骤配置 umlgo
                 StorageLocation: zrfcid === 'SD11'
-                    ? (item.ReceivingStorageLocation || item.StorageLocation || "")
+                    ? "CD01"
                     : (mptStepConfig?.umlgo || item.ReceivingStorageLocation || item.StorageLocation || ""),
                 PurchaseOrderQuantityUnit: unitOfMeasure || "",
                 TaxCode: mptStepConfig?.mwskz || "",
@@ -462,7 +464,7 @@ class PurchaseOrderCreateService {
         console.log('[PurchaseOrderService] buildPurchaseOrderData - zdfjy 类型:', typeof zdfjy);
         
         let purchaseOrderData = {
-            PurchaseOrderType: "Z09",
+            PurchaseOrderType: zrfcid === 'SD11' ? "Z08" : "Z09",
             PurchasingOrganization: isReturn ? (mptStepConfig?.bukrs || "") : (mptStepConfig?.ekorg || ""),
             PurchasingGroup: mptStepConfig?.ekgrp || "",
             Supplier: isReturn ? (mptStepConfig?.umwrk || "") : (mptStepConfig?.lifnr || ""),
@@ -471,7 +473,8 @@ class PurchaseOrderCreateService {
             YY1_FD_ZRFCID_PDH: zrfcid || "",
             // SD08 canum=10 赋值 N，其他流程/步骤赋值 Y
             YY1_FD_SGGZ_PDH: (zrfcid === 'SD08' && parseInt(canum) === 10) ? 'N' : 'Y',
-            SupplyingPlant: isReturn ? (mptStepConfig?.umwrk || "") : (mptStepConfig?.lifnr || ""),
+            // SD11 不赋值供货工厂
+            SupplyingPlant: zrfcid === 'SD11' ? "" : (isReturn ? (mptStepConfig?.umwrk || "") : (mptStepConfig?.lifnr || "")),
             _PurchaseOrderItem: purchaseOrderItems
         };
 

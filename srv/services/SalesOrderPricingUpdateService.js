@@ -74,7 +74,7 @@ class SalesOrderPricingUpdateService {
             // 根据 zrfcid 获取销售订单行项目数据
             let piSalesOrderRelRecords = [];
             let salesOrderItems = [];
-            if (zrfcid === 'SD01' || zrfcid === 'SD03' || zrfcid === 'SD06' || zrfcid === 'SD08' || zrfcid === 'SD12') {
+            if (zrfcid === 'SD01' || zrfcid === 'SD03' || zrfcid === 'SD06' || zrfcid === 'SD08' || zrfcid === 'SD12' || zrfcid === 'SD13') {
                 // 查询 PISalesOrderRel 表获取销售订单号和行号
                 piSalesOrderRelRecords = await this.getPISalesOrderRelRecords(businessDataList);
                 // 注意：运保费行（服务物料）不会生成销售订单号，
@@ -340,7 +340,7 @@ class SalesOrderPricingUpdateService {
         const step = parseInt(canum);
         
         // 更新 PMP0（取值优先 calcPrice 计算单价，否则用 PurchasePrice 采购单价）
-        if (zrfcid === 'SD01' || zrfcid === 'SD04' || zrfcid === 'SD06' || zrfcid === 'SD08' || zrfcid === 'SD11' || zrfcid === 'SD12' || (zrfcid === 'SD03' && step === 50)) {
+        if (zrfcid === 'SD01' || zrfcid === 'SD04' || zrfcid === 'SD06' || zrfcid === 'SD08' || zrfcid === 'SD11' || zrfcid === 'SD12' || (zrfcid === 'SD03' && step === 50) || zrfcid === 'SD13') {
             return [{
                 conditionType: 'PMP0',
                 valueField: 'PurchasePrice',
@@ -486,6 +486,7 @@ class SalesOrderPricingUpdateService {
                     case 'SD01':
                     case 'SD06':
                     case 'SD12':
+                    case 'SD13':
                         salesOrder = record.SalesOrder1;
                         salesOrderItem = record.SalesOrderItem1;
                         break;

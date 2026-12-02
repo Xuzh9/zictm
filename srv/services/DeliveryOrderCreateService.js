@@ -15,7 +15,7 @@ class DeliveryOrderCreateService {
 
     async execute(inputData) {
         try {
-            const { zrfcid, canum, serviceName, readsteps, objkey, zrfcLogid, zdfjy } = inputData;
+            const { zrfcid, canum, readsteps, zrfcLogid } = inputData;
             
             this.zrfcLogid = zrfcLogid;
 
@@ -112,7 +112,7 @@ class DeliveryOrderCreateService {
 
                     console.log('[DeliveryOrderCreateService] SD07/SD10 获取 PIDeliveryRel 数据:', JSON.stringify(deliveryRelDataList));
 
-                    if (deliveryRelDataList && deliveryRelDataList.length > 0) {
+                    if (deliveryRelDataList.length > 0) {
                         // 构建 DeliveryDocument+DeliveryDocumentItem -> {PIOrder, PIOrderItem} 的映射
                         const deliveryToPiMap = new Map();
                         deliveryRelDataList.forEach(item => {
@@ -211,9 +211,6 @@ class DeliveryOrderCreateService {
                 salesOrderType = businessDataList[0]?.SalesOrderType;
             }
 
-            // 根据 zdfjy 和 canum 查找 MPTStepConfig 配置
-            const mptStepConfig = await this.commonUtils.getMPTStepConfig(zdfjy, canum);
-            
             // 借贷项订单（CR/DR）不需要生成交货单，直接跳过
             if (salesOrderType === 'CR' || salesOrderType === 'DR') {
                 console.log(`销售订单类型 ${salesOrderType} 为借贷项订单，步骤跳过`);
@@ -240,7 +237,7 @@ class DeliveryOrderCreateService {
             
             // 根据 zrfcid、canum 和销售订单类型确定 API 配置
             let csrfUrl, createUrl;
-            if (((zrfcid === 'SD02' && canum === 30) || (zrfcid === 'SD04' && canum === 150) || (zrfcid === 'SD07' && canum === 50) || (zrfcid === 'SD11' && canum === 60)) && salesOrderType === 'CBRE') {
+            if (((zrfcid === 'SD04' && canum === 150) || (zrfcid === 'SD07' && canum === 50) || (zrfcid === 'SD11')) && salesOrderType === 'CBRE') {
                 // 使用退货交货单 API
                 csrfUrl = '/sap/opu/odata/sap/API_CUSTOMER_RETURNS_DELIVERY_SRV;v=2/A_ReturnsDeliveryHeader';
                 createUrl = '/sap/opu/odata/sap/API_CUSTOMER_RETURNS_DELIVERY_SRV;v=2/A_ReturnsDeliveryHeader';
@@ -270,7 +267,7 @@ class DeliveryOrderCreateService {
             const csrfToken = csrfResult.headers['x-csrf-token'];
 
             // 构建交货单创建数据（传入主行数据，一次性创建一张交货单）
-            const deliveryOrderData = await this.buildDeliveryOrderData(mainRowDataListForDelivery, mptStepConfig, zrfcid, canum, salesOrderType, sourceDocument);
+            const deliveryOrderData = await this.buildDeliveryOrderData(mainRowDataListForDelivery, zrfcid, canum, sourceDocument, businessDataList);
             
             console.log('交货单数据:', JSON.stringify(deliveryOrderData, null, 2));
 
@@ -303,14 +300,11 @@ class DeliveryOrderCreateService {
 
                 console.log('交货单创建成功:', deliveryDocument);
 
-                // 从返回结果中获取行项目号
-                const deliveryItems = responseData?.d?.to_DeliveryDocumentItem?.results || [];
-
                 switch (zrfcid) {
                     case 'SD07':
                     case 'SD10':
                         // 批量更新 PIDeliveryRel（使用原始业务数据，包括批次拆分行）
-                        await this.updatePIDeliveryRel(deliveryDocument, deliveryItems, businessDataList, salesOrderType);
+                        await this.updatePIDeliveryRel(deliveryDocument, businessDataList, salesOrderType);
                         break;
                     case 'SD02':
                     case 'SD04':
@@ -353,41 +347,41 @@ class DeliveryOrderCreateService {
 
     /**
      * 构建交货单创建数据
-     * @param {Object} businessData - 单行业务数据
-     * @param {Object} mptStepConfig - MPTStepConfig 配置
+     * @param {Array} businessDataList - 业务数据列表（SD07/SD10 为主行）
      * @param {string} zrfcid - 业务流程ID
-     * @param {string} salesOrderType - 销售订单类型
+     * @param {number|string} canum - 步骤序号
      * @param {string} sourceDocument - 上一步的 objkey（销售订单号）
+     * @param {Array} allBusinessDataList - 原始业务数据（含批次拆分行），用于计算主行交货数量
      * @returns {Object} 交货单创建数据
      */
-    async buildDeliveryOrderData(businessDataList, mptStepConfig, zrfcid, canum, salesOrderType, sourceDocument) {
+    async buildDeliveryOrderData(businessDataList, zrfcid, canum, sourceDocument, allBusinessDataList = businessDataList) {
         const { SELECT } = cds.ql;
 
-        // 批量预查 SDDocRel，构建 SalesOrder+SalesOrderItem -> 记录 的映射
-        let sdDocRelMap = new Map();
-        const SDDocRel = cds.entities['com.sap.zictm.SDDocRel'];
-        const salesOrders = [...new Set(businessDataList.map(i => i.SalesOrder).filter(v => v))];
-        const salesOrderItems = [...new Set(businessDataList.map(i => i.SalesOrderItem).filter(v => v))];
-        if (salesOrders.length > 0 && salesOrderItems.length > 0) {
-            const relRows = await cds.run(
-                SELECT.from(SDDocRel).where({
-                    zrfc_logid: this.zrfcLogid,
-                    SalesOrder: { in: salesOrders },
-                    SalesOrderItem: { in: salesOrderItems }
-                })
-            );
-            (relRows || []).forEach(r => {
-                sdDocRelMap.set(`${r.SalesOrder}-${r.SalesOrderItem}`, r);
-            });
+        // 批量预查 SDDocRel，构建 SalesOrder+SalesOrderItem -> 记录 的映射（仅 SD02/SD04/SD11 使用）
+        const sdDocRelMap = new Map();
+        const needSdDocRel = zrfcid === 'SD02' || zrfcid === 'SD04' || zrfcid === 'SD11';
+        if (needSdDocRel) {
+            const SDDocRel = cds.entities['com.sap.zictm.SDDocRel'];
+            const salesOrders = [...new Set(businessDataList.map(i => i.SalesOrder).filter(v => v))];
+            const salesOrderItems = [...new Set(businessDataList.map(i => i.SalesOrderItem).filter(v => v))];
+            if (salesOrders.length > 0 && salesOrderItems.length > 0) {
+                const relRows = await cds.run(
+                    SELECT.from(SDDocRel).where({
+                        zrfc_logid: this.zrfcLogid,
+                        SalesOrder: { in: salesOrders },
+                        SalesOrderItem: { in: salesOrderItems }
+                    })
+                );
+                (relRows || []).forEach(r => {
+                    sdDocRelMap.set(`${r.SalesOrder}-${r.SalesOrderItem}`, r);
+                });
+            }
+            console.log(`[DeliveryOrderCreateService] SDDocRel 预查询完成, 命中: ${sdDocRelMap.size} 条`);
         }
-        console.log(`[DeliveryOrderCreateService] SDDocRel 预查询完成, 命中: ${sdDocRelMap.size} 条`);
 
         // 构建行项目
         const deliveryItems = [];
         let skippedCount = 0;
-        // SD07 服务物料行没有 STO（无 RefDocItem），走 PIDeliveryRel/PISalesOrderRel 链取不到 SalesOrderItem，
-        // 需要回查对外销售订单行项目按物料号补全（懒加载，只有出现取不到行号的行时才查）
-        let salesOrderItemMap = null;
         for (const item of businessDataList) {
             // 服务类物料（保费 50199998/运费 50199999）不产生交货单行项目
             if (this.commonUtils.isServiceMaterial(item)) {
@@ -406,17 +400,6 @@ class DeliveryOrderCreateService {
                 referenceItem = relRow?.ExternalSalesOrderItem;
             } else if (zrfcid === 'SD07') {
                 referenceItem = item.SalesOrderItem;
-                if (!referenceItem) {
-                    // 关系表链取不到（典型：服务物料行不产生 STO），回查对外销售订单行项目按物料号补全
-                    if (salesOrderItemMap === null) {
-                        salesOrderItemMap = await this.getSalesOrderItemMap(sourceDocument);
-                    }
-                    const materialKey = this.normalizeMaterial(item.Material || item.Product || '');
-                    referenceItem = salesOrderItemMap.get(materialKey);
-                    if (referenceItem) {
-                        console.log(`[DeliveryOrderCreateService] 回查对外销售订单补全行号: Material=${item.Material || item.Product}, SalesOrderItem=${referenceItem}`);
-                    }
-                }
             } else if (zrfcid === 'SD10') {
                 referenceItem = item.PurchaseOrderItem1;    
             } else {
@@ -434,10 +417,31 @@ class DeliveryOrderCreateService {
                 continue;
             }
 
-            deliveryItems.push({
+            const deliveryItem = {
                 ReferenceSDDocument: sourceDocument,
                 ReferenceSDDocumentItem: referenceDocumentItem
-            });
+            };
+
+            // SD07/SD10 业务表为 DeliveryActualInfo，交货数量取 ActualDeliveryQuantity：
+            // 有批次拆分行时取同物料拆分行数量之和，无拆分行时取主行数量（与 DeliveryOrderItemUpdateService 主行更新口径一致）
+            if (zrfcid === 'SD07' || zrfcid === 'SD10') {
+                const mainMaterial = this.normalizeMaterial(item.Material || item.Product);
+                const splitRows = allBusinessDataList.filter(row =>
+                    row.ParentItem && row.ParentItem.trim() !== '' && row.ParentItem !== '000000' &&
+                    this.normalizeMaterial(row.Material || row.Product) === mainMaterial
+                );
+
+                const deliveryQuantity = splitRows.length > 0
+                    ? splitRows.reduce((sum, row) => sum + (Number(row.ActualDeliveryQuantity) || 0), 0)
+                    : Number(item.ActualDeliveryQuantity) || 0;
+
+                if (deliveryQuantity > 0) {
+                    deliveryItem.ActualDeliveryQuantity = String(deliveryQuantity);
+                    deliveryItem.DeliveryQuantityUnit = item.DeliveryQuantityUnit || '';
+                }
+            }
+
+            deliveryItems.push(deliveryItem);
         }
 
         console.log(`[DeliveryOrderCreateService] 构建交货单行项目: ${deliveryItems.length} 条, 跳过: ${skippedCount} 条, 参考单据: ${sourceDocument}`);
@@ -460,11 +464,10 @@ class DeliveryOrderCreateService {
      * 将交货单号批量更新到 PIDeliveryRel 表（SD07/SD10 使用）
      * 只更新 ParentItem 为空的行（批次拆分前的主行）
      * @param {string} deliveryDocument - 创建的交货单号
-     * @param {Array} deliveryItems - 交货单行项目列表
      * @param {Array} businessDataList - 业务数据列表
      * @param {string} salesOrderType - 销售订单类型
      */
-    async updatePIDeliveryRel(deliveryDocument, deliveryItems, businessDataList, salesOrderType) {
+    async updatePIDeliveryRel(deliveryDocument, businessDataList, salesOrderType) {
         try {
             const PIDeliveryRel = cds.entities['com.sap.zictm.PIDeliveryRel'];
             const { UPDATE, SELECT } = cds.ql;
@@ -578,24 +581,24 @@ class DeliveryOrderCreateService {
                 }
 
                 // 按 zrfcid/canum 决定写入的字段，行号直接用业务表 SalesOrderItem
+                // 对外：SD02 / SD04 canum=150 / SD11 canum=30
+                const isExternal = zrfcid === 'SD02'
+                    || (zrfcid === 'SD04' && canum === 150)
+                    || (zrfcid === 'SD11' && canum === 30);
+                // 公司间：SD04 canum=60 / SD11 canum=120
+                const isInterCompany = (zrfcid === 'SD04' && canum === 60)
+                    || (zrfcid === 'SD11' && canum === 120);
+
                 let setData;
-                if (zrfcid === 'SD02') {
-                    // SD02 固定更新对外外向交货单
+                if (isExternal) {
                     setData = {
                         ExternalOutboundDelivery: deliveryDocument,
                         ExternalOutboundDeliveryItem: docSalesOrderItem
                     };
-                } else if (zrfcid === 'SD04' && String(canum) === '60') {
-                    // SD04 canum 60：公司间外向交货单
+                } else if (isInterCompany) {
                     setData = {
                         InterCompanyOutboundDelivery: deliveryDocument,
                         InterCompanyOutboundDeliveryItem: docSalesOrderItem
-                    };
-                } else if (zrfcid === 'SD04' && String(canum) === '150') {
-                    // SD04 canum 150：对外外向交货单
-                    setData = {
-                        ExternalOutboundDelivery: deliveryDocument,
-                        ExternalOutboundDeliveryItem: docSalesOrderItem
                     };
                 } else {
                     console.warn(`[DeliveryOrderCreateService.updateSDDocRel] 未处理的 zrfcid/canum: ${zrfcid}/${canum}，跳过`);
@@ -631,82 +634,12 @@ class DeliveryOrderCreateService {
     }
 
     /**
-     * 格式化日期为 SAP OData 格式（/Date(timestamp)/）
-     * @param {string|Date} dateValue - 日期值
-     * @returns {string} 格式化后的日期字符串
-     */
-    formatDateForSAP(dateValue) {
-        let dateObj;
-        if (dateValue) {
-            dateObj = new Date(dateValue);
-        } else {
-            dateObj = new Date();
-        }
-        
-        // 格式：/Date(timestamp)/
-        return `/Date(${dateObj.getTime()})/`;
-    }
-
-    /**
      * 物料号归一化：去首尾空格、去前导零
      * @param {string} material - 物料号
      * @returns {string} 归一化后的物料号
      */
     normalizeMaterial(material) {
         return String(material || '').trim().replace(/^0+/, '');
-    }
-
-    /**
-     * 回查对外销售订单行项目，返回 归一化物料号 -> SalesOrderItem 的映射
-     * 用于 SD07 服务物料行（无 STO、无 RefDocItem，走关系表链取不到行号）补全参考行号
-     * @param {string} salesOrderNumber - 对外销售订单号
-     * @returns {Promise<Map<string, string>>} 物料号到销售订单行号的映射
-     */
-    async getSalesOrderItemMap(salesOrderNumber) {
-        const itemMap = new Map();
-        if (!salesOrderNumber) return itemMap;
-
-        try {
-            const itemUrl = `/sap/opu/odata/sap/API_SALES_ORDER_SRV/A_SalesOrder('${salesOrderNumber}')/to_Item`;
-            console.log('[DeliveryOrderCreateService] 回查对外销售订单行项目 URL:', itemUrl);
-
-            const response = await this.commonUtils.executeHttpRequestWithRetry(
-                {
-                    destinationName: this.commonUtils.getDestinationName()
-                },
-                {
-                    method: 'GET',
-                    url: itemUrl,
-                    headers: {
-                        'Accept': 'application/json',
-                        'sap-language': 'ZH'
-                    },
-                    validateStatus: function (status) {
-                        return true;
-                    }
-                }
-            );
-
-            if (response.status < 200 || response.status >= 300) {
-                console.error(`[DeliveryOrderCreateService] 回查对外销售订单 ${salesOrderNumber} 行项目失败，状态码: ${response.status}，响应: ${JSON.stringify(response.data).substring(0, 500)}`);
-                return itemMap;
-            }
-
-            const data = typeof response.data === 'string' ? JSON.parse(response.data) : response.data;
-            const items = data?.d?.results || [];
-            items.forEach(item => {
-                const key = this.normalizeMaterial(item.Material || item.Product || '');
-                if (key && !itemMap.has(key)) {
-                    itemMap.set(key, item.SalesOrderItem);
-                }
-            });
-
-            console.log(`[DeliveryOrderCreateService] 回查对外销售订单 ${salesOrderNumber} 行项目 ${items.length} 条, 物料: ${items.map(i => i.Material || i.Product || '').join(',')}`);
-            return itemMap;
-        } catch (error) {
-            console.error('[DeliveryOrderCreateService] 回查对外销售订单行项目异常:', error.message);
-            return itemMap;
-        }
     }
 
     /**

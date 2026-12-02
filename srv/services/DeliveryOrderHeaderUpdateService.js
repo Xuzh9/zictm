@@ -70,7 +70,6 @@
                 }
 
                 // 获取销售订单类型（SD07/SD10 canum=70 从 PIDeliveryRel 获取，其他从业务表获取）
-                // 需从业务表 SalesOrderType 获取（SD11 由 SD04 + CBRE 转成，业务表 SalesOrderType 即为 CBRE）
                 let salesOrderType;
                 if ((zrfcid === 'SD07' && canum === 70) || (zrfcid === 'SD10' && canum === 70)) {
                     try {
@@ -324,14 +323,13 @@
             if ((zrfcid === 'SD04' && canum === 110) || 
                 (zrfcid === 'SD07' && canum === 20) || 
                 zrfcid === 'SD09' || 
-                (zrfcid === 'SD10' && (canum === 20 || canum === 120)) ||
-                (zrfcid === 'SD11' && canum === 120) ) {
+                (zrfcid === 'SD10' && (canum === 20 || canum === 120)) ) {
                 //内向交货单 API
                 return {
                     csrfUrl: '/sap/opu/odata/sap/API_INBOUND_DELIVERY_SRV;v=0002/A_InbDeliveryHeader(\'{DeliveryDocument}\')',
                     updateUrl: "/sap/opu/odata/sap/API_INBOUND_DELIVERY_SRV;v=0002/A_InbDeliveryHeader('{DeliveryDocument}')"
                 };
-            } else if (( (zrfcid === 'SD07' && canum === 70) || (zrfcid === 'SD10' && canum === 70) || (zrfcid === 'SD02' && canum === 40) || (zrfcid === 'SD11' && canum === 61)) && salesOrderType === 'CBRE') {
+            } else if (( (zrfcid === 'SD07' && canum === 70) || (zrfcid === 'SD10' && canum === 70) || (zrfcid === 'SD02' && canum === 40) || (zrfcid === 'SD11' )) && salesOrderType === 'CBRE') {
                 //退货交货单 API
                 return {
                     csrfUrl: '/sap/opu/odata/sap/API_CUSTOMER_RETURNS_DELIVERY_SRV;v=2/A_ReturnsDeliveryHeader(\'{DeliveryDocument}\')',
