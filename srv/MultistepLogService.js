@@ -38,6 +38,43 @@ module.exports = srv => {
 
         return results;
     });
+    // 批量修改步骤状态（对应 zrfc_logid 下多个 canum 的 code，只改明细不动头表）
+    // 用法: POST .../MultistepHeadLog(<zrfc_logid>)/updateStepCodes
+    //       body: {"canums": [60, 70, 80], "code": "S"}
+    // 返回: 受影响行数
+    srv.on('updateStepCodes', MultistepHeadLog, async (req) => {
+        const targetKey = req.params[0];
+        if (!targetKey) return req.error(400, '请选择数据');
+
+        const zrfcLogid = targetKey.zrfc_logid;
+        const { canums, code } = req.data || {};
+
+        // 校验参数
+        if (!canums || !Array.isArray(canums) || canums.length === 0) {
+            return req.error(400, '参数 canums 必须是步骤编号数组，如 [60, 70, 80]');
+        }
+        if (!code || typeof code !== 'string' || code.length > 2) {
+            return req.error(400, '参数 code 必须是1-2位字符串，如 S/E/P/C');
+        }
+
+        console.log('[MultistepLogService] updateStepCodes - zrfcLogid:', zrfcLogid,
+                    ', canums:', JSON.stringify(canums), ', code:', code);
+
+        try {
+            const MultistepLog = cds.entities['com.sap.zictm.MultistepLog'];
+            const result = await cds.run(
+                UPDATE(MultistepLog)
+                    .set({ code })
+                    .where({ zrfc_logid: zrfcLogid, canum: { in: canums } })
+            );
+            const affected = result.affectedRows ?? 0;
+            console.log('[MultistepLogService] updateStepCodes 完成, 影响行数:', affected);
+            return affected;
+        } catch (error) {
+            console.error('[MultistepLogService] updateStepCodes 失败:', error.message);
+            return req.error(500, error.message);
+        }
+    });
 
     // 在头表 MultistepHeadLog 上注册重推 action
     srv.on('retryStep', MultistepHeadLog, async (req) => {

@@ -361,6 +361,23 @@ module.exports = cds.service.impl(async function () {
     });
 
     // --------------------------
+    // 批量内重复物料校验（同一请求内不能出现相同物料）
+    // --------------------------
+    const materialMap = new Map();
+    data.forEach((item, index) => {
+      const rowNum = index + 1;
+      const material = String(item.Material || '').trim();
+      if (!material) {
+        return;
+      }
+      if (materialMap.has(material)) {
+        errors.push(`第 ${rowNum} 条数据与第 ${materialMap.get(material)} 条数据重复：物料 [${material}] 在同一请求中不能重复`);
+      } else {
+        materialMap.set(material, rowNum);
+      }
+    });
+
+    // --------------------------
     // 检查必填字段校验结果（在执行数据库查询之前）
     // --------------------------
     if (errors.length > 0) {

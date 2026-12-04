@@ -6,6 +6,7 @@ service MultistepLogService {
     entity MultistepHeadLog @readonly as projection on db.MultistepHeadLog actions {
         action retryStep() returns MultistepHeadLog;
         action closeStep() returns MultistepHeadLog;
+        action updateStepCodes(canums: array of Integer, code: String) returns Integer;  
     };
     
     // 明细表
